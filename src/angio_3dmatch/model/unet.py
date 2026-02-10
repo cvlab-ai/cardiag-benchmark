@@ -147,11 +147,11 @@ class UNetModule(pl.LightningModule):
         opt_g = torch.optim.Adam(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
         opt_d = torch.optim.Adam(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
         
-        # sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        #     opt_g, T_0=50, T_mult=2, eta_min=1e-6
-        # )
-        # sch_d = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        #     opt_d, T_0=50, T_mult=2, eta_min=1e-7
-        # )
+        sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            opt_g, T_0=50, T_mult=2, eta_min=1e-6
+        )
+        sch_d = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            opt_d, T_0=50, T_mult=2, eta_min=1e-7
+        )
         
-        return [opt_g, opt_d]
+        return [opt_g, opt_d], [sch_g, sch_d]
