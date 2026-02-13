@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from monai.networks.nets import UNet
-from monai.losses import DiceLoss, FocalLoss
+from monai.losses import DiceLoss, FocalLoss, SoftclDiceLoss
 from torchmetrics.classification import MultilabelF1Score
 from .deeplab import DeepLabGenerator
 import torch.nn.utils.spectral_norm as spectral_norm
@@ -53,6 +53,7 @@ class UNetModule(pl.LightningModule):
         # )
         self.generator = DeepLabGenerator()
         
+        self.cldice_loss = SoftclDiceLoss()
         self.discriminator = UCNetDiscriminator(in_channels=23)
         self.dice_loss = DiceLoss(sigmoid=True, batch=True)
         self.focal_loss = FocalLoss(gamma=2.0)
@@ -75,6 +76,7 @@ class UNetModule(pl.LightningModule):
         
         opt_d.zero_grad()
         self.manual_backward(loss_d)
+        self.configure_gradient_clipping(opt_d, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
         opt_d.step()
         self.untoggle_optimizer(opt_d)
 
@@ -87,17 +89,22 @@ class UNetModule(pl.LightningModule):
         loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
         
         l_focal = self.focal_loss(logits, y)
+        l_cldice = self.cldice_loss(probs, y)
         l_dice = self.dice_loss(logits, y)
-        loss_g = (loss_g_adv * 0.05) + ((l_focal + l_dice) * self.hparams.lam)
-        
+
+        # l_cldice_w = if self.epoc
+
+        loss_g = (loss_g_adv * 0.05) + (l_dice + l_focal) * self.hparams.lam + 0.1 * l_cldice     
         opt_g.zero_grad()
         self.manual_backward(loss_g)
+        self.configure_gradient_clipping(opt_g, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
         opt_g.step()
         self.untoggle_optimizer(opt_g)
         self.log_dict({
             "train/loss_g": loss_g, 
             "train/loss_d": loss_d,
             "train/dice": l_dice,
+            "train/cldice": l_cldice,
             "train/focal": l_focal,
         }, prog_bar=True)
 
@@ -156,11 +163,14 @@ class UNetModule(pl.LightningModule):
         opt_g = torch.optim.Adam(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
         opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
         
-        sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            opt_g, T_0=50, T_mult=2, eta_min=1e-6
-        )
-        sch_d = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            opt_d, T_0=50, T_mult=2, eta_min=1e-7
-        )
+        # sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        #     opt_g, T_0=50, T_mult=2, eta_min=1e-6
+        # )
+        # sch_d = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        #     opt_d, T_0=50, T_mult=2, eta_min=1e-7
+        # )
         
+        sch_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=50, eta_min=1e-6)
+        sch_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=50, eta_min=1e-7)
+
         return [opt_g, opt_d], [sch_g, sch_d]
