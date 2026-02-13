@@ -5,6 +5,10 @@ from monai.transforms import MapTransform
 import json
 from pathlib import Path
 from monai.data import Dataset
+from monai.data import MetaTensor
+
+
+CORONARY_20_IDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21]
 
 
 class LoadARCADECOCOd(MapTransform):
@@ -61,3 +65,35 @@ class ARCADEInstanceDataset(Dataset):
             } 
             for img in data["images"]
         ]
+
+
+class ArterySideIndicatord(MapTransform):
+    def __init__(self, keys, right_artery_ids, label_key):
+        super().__init__(keys)
+        self.label_key = label_key
+        self.right_artery_ids = right_artery_ids
+
+    def __call__(self, data):
+        d = dict(data)
+        label = d[self.label_key]
+        img = d["image"]
+        
+        is_right = False
+        for rid in self.right_artery_ids:
+            if rid in CORONARY_20_IDS:
+                idx = CORONARY_20_IDS.index(rid)
+                if torch.any(label[idx] > 0):
+                    is_right = True
+                    break
+
+        fill_value = 1.0 if is_right else 0.0
+        
+        side_tensor = torch.full((1, *img.shape[1:]), fill_value, dtype=img.dtype, device=img.device)
+        
+        if isinstance(img, MetaTensor):
+            side_tensor = MetaTensor(side_tensor, meta=img.meta)
+        
+        for key in self.keys:
+            d[key] = side_tensor
+        
+        return d

@@ -8,14 +8,19 @@ import numpy as np
 from monai.networks.nets import UNet
 from monai.losses import DiceLoss, FocalLoss
 from torchmetrics.classification import MultilabelF1Score
-from monai.networks.nets import UNETR
+from .deeplab import DeepLabGenerator
+import torch.nn.utils.spectral_norm as spectral_norm
 
 class UCNetDiscriminator(nn.Module):
-    def __init__(self, in_channels=22): # 2 (input) + 20 (mask)
+    def __init__(self, in_channels=23): # 2 (input) + 20 (mask) + 1 (side)
         super().__init__()
-        def block(in_c, out_c, stride=2):
+        def block(in_c, out_c, stride=2, use_spectral=True):
+            conv = nn.Conv2d(in_c, out_c, 4, stride=stride, padding=1, bias=False)
+            if use_spectral:
+                conv = spectral_norm(conv)
+            
             return nn.Sequential(
-                nn.Conv2d(in_c, out_c, 4, stride=stride, padding=1, bias=False),
+                conv,
                 nn.InstanceNorm2d(out_c),
                 nn.LeakyReLU(0.2, inplace=True)
             )
@@ -25,29 +30,30 @@ class UCNetDiscriminator(nn.Module):
             block(64, 128),
             block(128, 256),
             block(256, 512, stride=1),
-            nn.Conv2d(512, 1, 4, padding=1) # PatchGAN
+            spectral_norm(nn.Conv2d(512, 1, 4, padding=1)) # PatchGAN
         )
 
     def forward(self, x, labels):
         return self.model(torch.cat([x, labels], dim=1))
 
 class UNetModule(pl.LightningModule):
-    def __init__(self, lam=1.0, lr_g=2e-4, lr_d=1e-5):
+    def __init__(self, lam=1.0, lr_g=5e-4, lr_d=1e-5):
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
 
-        self.generator = UNet(
-            spatial_dims=2,
-            in_channels=2,
-            out_channels=20,
-            channels=(64, 128, 256, 512, 512, 512, 512, 512),
-            strides=(2, 2, 2, 2, 2, 2, 2),
-            num_res_units=2,
-            norm="INSTANCE"
-        )
+        # self.generator = UNet(
+        #     spatial_dims=2,
+        #     in_channels=3,
+        #     out_channels=20,
+        #     channels=(64, 128, 256, 512, 512, 512, 512, 512),
+        #     strides=(2, 2, 2, 2, 2, 2, 2),
+        #     num_res_units=2,
+        #     norm="INSTANCE"
+        # )
+        self.generator = DeepLabGenerator()
         
-        self.discriminator = UCNetDiscriminator(in_channels=22)
+        self.discriminator = UCNetDiscriminator(in_channels=23)
         self.dice_loss = DiceLoss(sigmoid=True, batch=True)
         self.focal_loss = FocalLoss(gamma=2.0)
         self.val_f1 = MultilabelF1Score(num_labels=20, average='weighted')
@@ -57,7 +63,6 @@ class UNetModule(pl.LightningModule):
         opt_g, opt_d = self.optimizers()
 
         self.toggle_optimizer(opt_d)
-        
         with torch.no_grad():
             fake_y = torch.sigmoid(self.generator(x))
         
@@ -83,7 +88,7 @@ class UNetModule(pl.LightningModule):
         
         l_focal = self.focal_loss(logits, y)
         l_dice = self.dice_loss(logits, y)
-        loss_g = (loss_g_adv * 0.1) + ((l_focal + l_dice) * self.hparams.lam)
+        loss_g = (loss_g_adv * 0.05) + ((l_focal + l_dice) * self.hparams.lam)
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -92,7 +97,8 @@ class UNetModule(pl.LightningModule):
         self.log_dict({
             "train/loss_g": loss_g, 
             "train/loss_d": loss_d,
-            "train/dice": l_dice
+            "train/dice": l_dice,
+            "train/focal": l_focal,
         }, prog_bar=True)
 
     def validation_step(self, batch, batch_idx):
@@ -108,12 +114,15 @@ class UNetModule(pl.LightningModule):
 
         if batch_idx == 0 and self.current_epoch % 5 == 0:
             orig_img = batch.get("image", x)[:, 0:1]
-            self._visualize_overlay(orig_img[0], y[0], preds[0])
-            self._visualize_overlay(orig_img[1], y[1], preds[1])
-            self._visualize_overlay(orig_img[2], y[2], preds[2])
+
+            def get_side(ix):
+                return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
+            self._visualize_overlay(orig_img[0], y[0], preds[0], get_side(0))
+            self._visualize_overlay(orig_img[1], y[1], preds[1], get_side(1))
+            self._visualize_overlay(orig_img[2], y[2], preds[2], get_side(2))
 
 
-    def _visualize_overlay(self, img, gt, pred):
+    def _visualize_overlay(self, img, gt, pred, side):
         img_np = img[0].cpu().numpy()
         
         def to_map(tensor):
@@ -126,7 +135,7 @@ class UNetModule(pl.LightningModule):
         fig, axes = plt.subplots(1, 2, figsize=(12, 6))
         num_classes = 20
 
-        for ax, m, title in zip(axes, [gt_map, pred_map], ["Ground Truth", "GAN Prediction"]):
+        for ax, m, title in zip(axes, [gt_map, pred_map], ["Ground Truth", f"GAN Prediction {side}"]):
             ax.imshow(img_np, cmap='gray')
             
             ax.imshow(
@@ -145,7 +154,7 @@ class UNetModule(pl.LightningModule):
 
     def configure_optimizers(self):
         opt_g = torch.optim.Adam(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
-        opt_d = torch.optim.Adam(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
+        opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
         
         sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
             opt_g, T_0=50, T_mult=2, eta_min=1e-6

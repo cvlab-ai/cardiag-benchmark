@@ -12,4 +12,5 @@ dependencies = [
     "pycocotools>=2.0.11",
     "pytorch-lightning>=2.6.1",
     "tensorboard>=2.20.0",
+    "torchvision>=0.25.0",
 ]

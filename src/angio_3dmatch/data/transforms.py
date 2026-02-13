@@ -5,9 +5,8 @@ from monai.transforms import (
     RandRotated, ToTensord, EnsureChannelFirstd, MapTransform,
     Rotate90d, Flipd
 )
-from .arcade import LoadARCADECOCOd
+from .arcade import LoadARCADECOCOd, ArterySideIndicatord, CORONARY_20_IDS
 
-CORONARY_20_IDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21]
 
 class ManualGrayscale(MapTransform):
     def __call__(self, data):
@@ -36,10 +35,15 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         ManualGrayscale(keys=["image"]), 
         
         ScaleIntensityd(keys=["image", "binary_mask"]),
-        ConcatItemsd(keys=["image", "binary_mask"], name="conditioned_input"),
+        ArterySideIndicatord(
+            keys=["side"],
+            label_key="label",
+            right_artery_ids=[1, 2, 3, 4, 20, 21]
+        ),
+        ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
     ]
 
-    nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "binary_mask"]))
+    nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"]))
     return Compose(nodes)
 
 def get_train_transforms(data_dir: Path):
