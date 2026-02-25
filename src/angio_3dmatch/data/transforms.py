@@ -3,7 +3,7 @@ from pathlib import Path
 from monai.transforms import (
     Compose, LoadImaged, ScaleIntensityd, ConcatItemsd, 
     RandRotated, ToTensord, EnsureChannelFirstd, MapTransform,
-    Rotate90d, Flipd
+    Rotate90d, Flipd, GaussianSmoothD
 )
 from .arcade import LoadARCADECOCOd, ArterySideIndicatord, CORONARY_20_IDS
 
@@ -33,7 +33,6 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         LoadImaged(keys=["image"]),
         EnsureChannelFirstd(keys=["image"]),
         ManualGrayscale(keys=["image"]), 
-        
         ScaleIntensityd(keys=["image", "binary_mask"]),
         ArterySideIndicatord(
             keys=["side"],
@@ -43,6 +42,8 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
     ]
 
+    if stage == "train":
+        nodes.append(GaussianSmoothD(keys=["label"], sigma=1.0))
     nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"]))
     return Compose(nodes)
 

@@ -58,27 +58,39 @@ class UNetModule(pl.LightningModule):
         self.dice_loss = DiceLoss(sigmoid=True, batch=True)
         self.focal_loss = FocalLoss(gamma=2.0)
         self.val_f1 = MultilabelF1Score(num_labels=20, average='weighted')
+        
+        # self.register_buffer("feature_bank", torch.zeros(self.dataset_size, self.feature_dim))
+        # self.register_buffer("sample_weights", torch.ones(self.dataset_size))
+        # self.contamination = 0.02
 
-    def training_step(self, batch):
+    def training_step(self, batch, batch_idx):
         x, y = batch["conditioned_input"], batch["label"]
+        indices = batch["image_id"]
         opt_g, opt_d = self.optimizers()
 
-        self.toggle_optimizer(opt_d)
-        with torch.no_grad():
-            fake_y = torch.sigmoid(self.generator(x))
-        
-        pred_real = self.discriminator(x, y)
-        pred_fake = self.discriminator(x, fake_y)
-        
-        loss_d_real = F.binary_cross_entropy_with_logits(pred_real, torch.full_like(pred_real, 0.9))
-        loss_d_fake = F.binary_cross_entropy_with_logits(pred_fake, torch.zeros_like(pred_fake))
-        loss_d = (loss_d_real + loss_d_fake) / 2
-        
-        opt_d.zero_grad()
-        self.manual_backward(loss_d)
-        self.configure_gradient_clipping(opt_d, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
-        opt_d.step()
-        self.untoggle_optimizer(opt_d)
+
+        if batch_idx % 2 == 0:
+            self.toggle_optimizer(opt_d)
+            with torch.no_grad():
+                fake_y = torch.sigmoid(self.generator(x))
+            
+            pred_real = self.discriminator(x, y)
+            pred_fake = self.discriminator(x, fake_y)
+            
+            # self.feature_bank[indices] = feat_real.detach()
+
+            loss_d_real = F.binary_cross_entropy_with_logits(pred_real, torch.full_like(pred_real, 0.9))
+            loss_d_fake = F.binary_cross_entropy_with_logits(pred_fake, torch.zeros_like(pred_fake))
+            loss_d = (loss_d_real + loss_d_fake) / 2
+            
+            opt_d.zero_grad()
+            self.manual_backward(loss_d)
+            self.configure_gradient_clipping(opt_d, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
+            opt_d.step()
+            self.untoggle_optimizer(opt_d)
+            self.log_dict({
+                "train/loss_d": loss_d
+            })
 
         self.toggle_optimizer(opt_g)
         
@@ -90,9 +102,7 @@ class UNetModule(pl.LightningModule):
         
         l_focal = self.focal_loss(logits, y)
         l_cldice = self.cldice_loss(probs, y)
-        l_dice = self.dice_loss(logits, y)
-
-        # l_cldice_w = if self.epoc
+        l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
         loss_g = (loss_g_adv * 0.05) + (l_dice + l_focal) * self.hparams.lam + 0.1 * l_cldice     
         opt_g.zero_grad()
@@ -102,7 +112,6 @@ class UNetModule(pl.LightningModule):
         self.untoggle_optimizer(opt_g)
         self.log_dict({
             "train/loss_g": loss_g, 
-            "train/loss_d": loss_d,
             "train/dice": l_dice,
             "train/cldice": l_cldice,
             "train/focal": l_focal,
@@ -174,3 +183,14 @@ class UNetModule(pl.LightningModule):
         sch_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=50, eta_min=1e-7)
 
         return [opt_g, opt_d], [sch_g, sch_d]
+    
+    # def on_train_epoch_end(self):
+    #     from sklearn.neighbors import LocalOutlierFactor
+    #     if self.current_epoch % 5 == 0 and self.current_epoch > 0:
+    #         feats = self.feature_bank.cpu().numpy()
+    #         lof = LocalOutlierFactor(n_neighbors=20, contamination=self.contamination)
+    #         is_inlier = lof.fit_predict(feats)
+    #         new_weights = torch.where(torch.from_numpy(is_inlier) == 1, 1.0, 0.1).float()
+    #         self.sample_weights.copy_(new_weights.to(self.device))
+    #         print(f"LOF Update: Found {torch.sum(new_weights == 0.1)} outliers.")
+       
