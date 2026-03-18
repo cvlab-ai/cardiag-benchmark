@@ -132,7 +132,8 @@ class UNetModule(pl.LightningModule):
         
         self.cldice_loss = SoftclDiceLoss()
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
-        self.supcon_loss = MultiMarginProxyAnchor(num_classes=21, embedding_size=self.embedding_dim)
+        # self.supcon_loss = MultiMarginProxyAnchor(num_classes=21, embedding_size=self.embedding_dim)
+        self.supcon_loss = losses.SupConLoss(temperature=0.1)
         self.val_f1 = MulticlassF1Score(num_classes=21, average='weighted', ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=21, average='macro', ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=21, average=None)
@@ -235,7 +236,8 @@ class UNetModule(pl.LightningModule):
         
         logits, features = self.generator(x)
         probs = F.softmax(logits, dim=1) 
-        
+        l_contrastive= self.contrastive_loss(features, y)
+
         pred_fake_g = self.discriminator(x, probs)
         loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
         
@@ -244,7 +246,7 @@ class UNetModule(pl.LightningModule):
         l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + l_cldice 
+        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + 0.1 * l_cldice + 0.5 * l_contrastive
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
