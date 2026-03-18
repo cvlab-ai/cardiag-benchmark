@@ -8,15 +8,15 @@ import copy
 import torch.nn.utils.spectral_norm as spectral_norm
 
 from monai.networks.nets import UNet
-from monai.losses import DiceLoss, FocalLoss, SoftclDiceLoss
-from torchmetrics.classification import MultilabelF1Score
+from monai.losses import DiceLoss, SoftclDiceLoss
+from torchmetrics.classification import MulticlassF1Score 
 from .deeplab import DeepLabGenerator
 from .contrastive import *
 from pytorch_metric_learning import losses
 
 
 class UCNetDiscriminator(nn.Module):
-    def __init__(self, in_channels=23): # 2 (input) + 20 (mask) + 1 (side)
+    def __init__(self, in_channels=24): 
         super().__init__()
         def block(in_c, out_c, stride=2, use_spectral=True):
             conv = nn.Conv2d(in_c, out_c, 4, stride=stride, padding=1, bias=False)
@@ -41,6 +41,41 @@ class UCNetDiscriminator(nn.Module):
         return self.model(torch.cat([x, labels], dim=1))
 
 
+class BalancedGroupSoftmaxLoss(nn.Module):
+    def __init__(self, group_splits, ignore_index=-100):
+        super().__init__()
+        self.group_splits = group_splits
+        self.ignore_index = ignore_index
+
+    def forward(self, logits, targets):
+        loss = 0.0
+        valid_groups = 0
+
+        for group in self.group_splits:
+            group_tensor = torch.tensor(group, device=logits.device)
+            mask = torch.isin(targets, group_tensor)
+            
+            if not mask.any():
+                continue
+                
+            group_logits = logits[:, group, :, :]
+            group_targets = torch.full_like(targets, self.ignore_index)
+            
+            for new_idx, orig_idx in enumerate(group):
+                group_targets[targets == orig_idx] = new_idx
+            
+            group_loss = F.cross_entropy(
+                group_logits, 
+                group_targets, 
+                ignore_index=self.ignore_index
+            )
+            
+            loss += group_loss
+            valid_groups += 1
+
+        return loss / max(valid_groups, 1)
+
+
 class MultiMarginProxyAnchor(nn.Module):
     def __init__(self, num_classes, embedding_size, margin=1.0, alpha=32):
         super().__init__()
@@ -52,31 +87,22 @@ class MultiMarginProxyAnchor(nn.Module):
         self.alpha = alpha # Controls the 'sharpness' of the push
         
         self.register_buffer("margins", torch.full((num_classes,), margin))
-        self.margins[10] = 3 * margin
-        self.margins[11] =  3 * margin
-        self.margins[9] = 2 * margin
-        self.margins[17] = 2 * margin
+        
+        self.margins[11] = 3 * margin # Was 10
+        self.margins[12] = 3 * margin # Was 11
+        self.margins[10] = 2 * margin # Was 9
+        self.margins[18] = 2 * margin # Was 17
 
     def forward(self, features, labels):
-        # Normalize features and proxies to the hypersphere
         features = nn.functional.normalize(features, p=2, dim=1)
         proxies = nn.functional.normalize(self.proxies, p=2, dim=1)
         
-        # Cosine Similarity Matrix
         cos = torch.matmul(features, proxies.t()) # [Batch, NumClasses]
-        
-        # 2. Apply the Class-Specific Margins
-        # Subtract margin from positive pairs, add to negative pairs
         pos_mask = torch.zeros_like(cos)
         pos_mask.scatter_(1, labels.unsqueeze(1), 1)
         neg_mask = 1 - pos_mask
-        
-        # Positive Loss: Pull features toward their class proxy
-        # We subtract the specific margin for that class
         pos_exp = torch.exp(-self.alpha * (cos - self.margins.unsqueeze(0)))
         pos_loss = torch.sum(pos_mask * pos_exp) / (torch.sum(pos_mask) + 1e-6)
-        
-        # Negative Loss: Push features away from other proxies
         neg_exp = torch.exp(self.alpha * (cos + self.margins.unsqueeze(0)))
         neg_loss = torch.sum(neg_mask * neg_exp) / (torch.sum(neg_mask) + 1e-6)
         
@@ -89,14 +115,22 @@ class UNetModule(pl.LightningModule):
         self.save_hyperparameters()
         self.automatic_optimization = False
         self.embedding_dim=64
-        self.generator = DeepLabGenerator()
-        self.discriminator = UCNetDiscriminator(in_channels=23)
+        
+        self.generator = DeepLabGenerator() 
+        self.discriminator = UCNetDiscriminator(in_channels=24)
+        self.groups = [
+            [0, 1, 2, 3, 4, 5, 6, 13, 16, 19],         # EASY
+            [0, 7, 8, 9, 20],                          # SEMI
+            [0, 10, 11, 12, 14, 15, 17, 18]            # HARD
+        ]
+        self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
+        
         self.cldice_loss = SoftclDiceLoss()
-        self.focal_loss = FocalLoss(gamma=2.0)
-        self.dice_loss = DiceLoss(sigmoid=True, batch=True)
-        self.supcon_loss = MultiMarginProxyAnchor(num_classes=20, embedding_size=self.embedding_dim)
-        self.val_f1 = MultilabelF1Score(num_labels=20, average='weighted')
-        self.val_f1_perclass = MultilabelF1Score(num_labels=20, average=None)
+        self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
+        self.supcon_loss = MultiMarginProxyAnchor(num_classes=21, embedding_size=self.embedding_dim)
+        self.val_f1 = MulticlassF1Score(num_classes=21, average='weighted', ignore_index=0)
+        self.val_f1_macro = MulticlassF1Score(num_classes=21, average='macro', ignore_index=0)
+        self.val_f1_perclass = MulticlassF1Score(num_classes=21, average=None)
 
         self.ema_generator = DeepLabGenerator()
         self.ema_generator.load_state_dict(self.generator.state_dict())
@@ -144,39 +178,30 @@ class UNetModule(pl.LightningModule):
         return l_contrast
 
     def _update_ema(self):
-        """Update the EMA weights and buffers with safe typing."""
         self.ema_step += 1
-        # Use our custom step counter to avoid PL manual optimization quirks
         decay = min(self.ema_decay, 1.0 - 1.0 / self.ema_step.item())
         
         with torch.no_grad():
-            # Update Parameters (Weights & Biases)
             for ema_v, model_v in zip(self.ema_generator.parameters(), self.generator.parameters()):
                 ema_v.lerp_(model_v, weight=1.0 - decay)
-            
-            # Update Buffers (BatchNorm/InstanceNorm stats)
             for ema_b, model_b in zip(self.ema_generator.buffers(), self.generator.buffers()):
-                # Skip our custom step tracker
                 if ema_b is self.ema_step:
                     continue
-                
-                # Smooth the floating point stats (mean/var)
                 if ema_b.is_floating_point():
                     ema_b.lerp_(model_b, weight=1.0 - decay)
-                # Hard-copy integer stats (num_batches_tracked)
                 else:
                     ema_b.copy_(model_b)
 
     def training_step(self, batch, batch_idx):
         x, y = batch["conditioned_input"], batch["label"]
-        indices = batch["image_id"]
+        y_indices = torch.argmax(y, dim=1)
+        
         opt_g, opt_d = self.optimizers()
-
 
         if batch_idx % 2 == 0:
             self.toggle_optimizer(opt_d)
             with torch.no_grad():
-                fake_y = torch.sigmoid(self.generator(x)[0])
+                fake_y = F.softmax(self.generator(x)[0], dim=1)
             
             pred_real = self.discriminator(x, y)
             pred_fake = self.discriminator(x, fake_y)
@@ -189,25 +214,23 @@ class UNetModule(pl.LightningModule):
             self.configure_gradient_clipping(opt_d, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
             opt_d.step()
             self.untoggle_optimizer(opt_d)
-            self.log_dict({
-                "train/loss_d": loss_d
-            })
+            self.log_dict({"train/loss_d": loss_d})
 
         self.toggle_optimizer(opt_g)
         
         logits, features = self.generator(x)
-        probs = torch.sigmoid(logits)
-        # l_contrast = self.contrastive_loss(features, y)
+        probs = F.softmax(logits, dim=1) 
         
         pred_fake_g = self.discriminator(x, probs)
         loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
         
-        l_focal = self.focal_loss(logits, y)
+        l_bgs = self.bgs_loss(logits, y_indices)
+        
         l_cldice = self.cldice_loss(probs, y)
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = (loss_g_adv * 0.05) + (l_dice + l_focal) * self.hparams.lam + 0.1 * l_cldice 
-        # + 0.5 * l_contrast  
+        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + 0.1 * l_cldice 
+        
         opt_g.zero_grad()
         self.manual_backward(loss_g)
         self.configure_gradient_clipping(opt_g, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
@@ -218,30 +241,33 @@ class UNetModule(pl.LightningModule):
             "train/loss_g": loss_g, 
             "train/dice": l_dice,
             "train/cldice": l_cldice,
-            "train/focal": l_focal,
-            # "train/contrast": l_contrast,
+            "train/bgs": l_bgs,
         }, prog_bar=True)
 
     def validation_step(self, batch, batch_idx):
         self.ema_generator.eval()
         x, y = batch["conditioned_input"], batch["label"]
-        logits = self.ema_generator(x)[0]
-        preds = torch.sigmoid(logits)
+        y_indices = torch.argmax(y, dim=1)
         
-        self.val_f1.update(preds, y.long())
+        logits = self.ema_generator(x)[0]
+        preds = F.softmax(logits, dim=1)
+        pred_indices = torch.argmax(preds, dim=1)
+        
+        self.val_f1.update(pred_indices, y_indices)
+        self.val_f1_macro.update(pred_indices, y_indices)
+        self.val_f1_perclass.update(pred_indices, y_indices)
+        
         val_dice = self.dice_loss(logits, y)
         
         self.log("val/dice", val_dice, on_epoch=True, prog_bar=True)
         self.log("val/f1", self.val_f1, on_epoch=True)
-
-        self.val_f1_perclass.update(preds, y.long())
-      
-
+        self.log("val/f1_macro", self.val_f1_macro, on_epoch=True)
         if batch_idx == 0 and self.current_epoch % 5 == 0:
             orig_img = batch.get("image", x)[:, 0:1]
             per_class_scores = self.val_f1_perclass.compute()
             for i, score in enumerate(per_class_scores):
-                self.log(f"val/per_class_f1/cls_{i}", score)
+                if i == 0: continue
+                self.log(f"val/per_class_f1/cls_{i-1}", score)
             self.val_f1_perclass.reset()
 
             def get_side(ix):
@@ -255,14 +281,15 @@ class UNetModule(pl.LightningModule):
         img_np = img[0].cpu().numpy()
         
         def to_map(tensor):
-            m = torch.argmax(tensor, dim=0) + 1
-            mask = (tensor.max(dim=0)[0] > 0.5)
+            m = torch.argmax(tensor, dim=0) 
+            max_probs = tensor.max(dim=0)[0]
+            mask = (max_probs > 0.5) 
             return (m * mask).cpu().numpy()
 
         gt_map, pred_map = to_map(gt), to_map(pred)
         
         fig, axes = plt.subplots(1, 2, figsize=(12, 6))
-        num_classes = 20
+        num_vessels = 20 
 
         for ax, m, title in zip(axes, [gt_map, pred_map], ["Ground Truth", f"GAN Prediction {side}"]):
             ax.imshow(img_np, cmap='gray')
@@ -272,7 +299,7 @@ class UNetModule(pl.LightningModule):
                 cmap='tab20', 
                 alpha=0.5, 
                 vmin=1, 
-                vmax=num_classes
+                vmax=num_vessels
             )
             
             ax.set_title(title)
@@ -284,13 +311,6 @@ class UNetModule(pl.LightningModule):
     def configure_optimizers(self):
         opt_g = torch.optim.Adam(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
         opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
-        
-        # sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        #     opt_g, T_0=50, T_mult=2, eta_min=1e-6
-        # )
-        # sch_d = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        #     opt_d, T_0=50, T_mult=2, eta_min=1e-7
-        # )
         
         sch_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=50, eta_min=1e-6)
         sch_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=50, eta_min=1e-7)

@@ -23,23 +23,23 @@ class LoadARCADECOCOd(MapTransform):
         ann_ids = self.coco.getAnnIds(imgIds=image_id)
         anns = self.coco.loadAnns(ann_ids)
 
-        label_tensor = torch.zeros((20, 512, 512))
+        label_tensor = torch.zeros((21, 512, 512)) 
         binary_mask = torch.zeros((1, 512, 512))
 
         for ann in anns:
             cat_id = ann['category_id']
             if cat_id in self.target_segments:
                 mask = self.coco.annToMask(ann)
-                mask = torch.from_numpy(mask).unsqueeze(0)
-                
-                idx = self.target_segments.index(cat_id)
-                label_tensor[idx] = torch.maximum(label_tensor[idx], mask.float())
-                binary_mask = torch.maximum(binary_mask, mask.float())
+                mask = torch.from_numpy(mask).float()
+                idx = self.target_segments.index(cat_id) + 1 
+                label_tensor[idx] = torch.maximum(label_tensor[idx], mask)
+                binary_mask = torch.maximum(binary_mask, mask.unsqueeze(0))
+
+        label_tensor[0] = 1.0 - binary_mask.squeeze(0)
 
         d["label"] = label_tensor
         d["binary_mask"] = binary_mask
         return d
-
 
 class ARCADEInstanceDataset(Dataset):
     def __init__(self, data_dir: Path, ann_path: Path, stage: str, transform=None):
