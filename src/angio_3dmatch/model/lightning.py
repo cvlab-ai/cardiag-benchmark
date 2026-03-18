@@ -34,7 +34,7 @@ class UCNetDiscriminator(nn.Module):
             block(64, 128),
             block(128, 256),
             block(256, 512, stride=1),
-            spectral_norm(nn.Conv2d(512, 1, 4, padding=1)) # PatchGAN
+            spectral_norm(nn.Conv2d(512, 1, 4, padding=1))
         )
 
     def forward(self, x, labels):
@@ -42,9 +42,10 @@ class UCNetDiscriminator(nn.Module):
 
 
 class BalancedGroupSoftmaxLoss(nn.Module):
-    def __init__(self, group_splits, ignore_index=-100):
+    def __init__(self, group_splits, bg_weight=0.01, ignore_index=-100):
         super().__init__()
         self.group_splits = group_splits
+        self.bg_weight = bg_weight 
         self.ignore_index = ignore_index
 
     def forward(self, logits, targets):
@@ -61,12 +62,16 @@ class BalancedGroupSoftmaxLoss(nn.Module):
             group_logits = logits[:, group, :, :]
             group_targets = torch.full_like(targets, self.ignore_index)
             
+            weights = torch.ones(len(group), device=logits.device)
+            weights[0] = self.bg_weight 
+            
             for new_idx, orig_idx in enumerate(group):
                 group_targets[targets == orig_idx] = new_idx
             
             group_loss = F.cross_entropy(
                 group_logits, 
                 group_targets, 
+                weight=weights, 
                 ignore_index=self.ignore_index
             )
             
@@ -160,6 +165,15 @@ class UNetModule(pl.LightningModule):
             )
         })
 
+
+    def _append_coords(self, x):
+            B, C, H, W = x.shape
+            y_coords = torch.linspace(-1, 1, steps=H, device=x.device, dtype=x.dtype)
+            x_coords = torch.linspace(-1, 1, steps=W, device=x.device, dtype=x.dtype)
+            y_grid = y_coords.view(1, 1, H, 1).expand(B, 1, H, W)
+            x_grid = x_coords.view(1, 1, 1, W).expand(B, 1, H, W)
+            return torch.cat([x, x_grid, y_grid], dim=1)
+
     def contrastive_loss(self, features, y):
         weights = {"feat_low": 0.1, "feat_mid": 0.3, "feat_high": 0.6}
         l_contrast = 0.0
@@ -194,11 +208,12 @@ class UNetModule(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         x, y = batch["conditioned_input"], batch["label"]
+        # x = self._append_coords(x)
         y_indices = torch.argmax(y, dim=1)
         
         opt_g, opt_d = self.optimizers()
 
-        if batch_idx % 2 == 0:
+        if batch_idx % 4 == 0:
             self.toggle_optimizer(opt_d)
             with torch.no_grad():
                 fake_y = F.softmax(self.generator(x)[0], dim=1)
@@ -226,10 +241,10 @@ class UNetModule(pl.LightningModule):
         
         l_bgs = self.bgs_loss(logits, y_indices)
         
-        l_cldice = self.cldice_loss(probs, y)
+        l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + 0.1 * l_cldice 
+        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + l_cldice 
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -242,11 +257,13 @@ class UNetModule(pl.LightningModule):
             "train/dice": l_dice,
             "train/cldice": l_cldice,
             "train/bgs": l_bgs,
+            "train/adv": loss_g_adv,
         }, prog_bar=True)
 
     def validation_step(self, batch, batch_idx):
         self.ema_generator.eval()
         x, y = batch["conditioned_input"], batch["label"]
+        # x = self._append_coords(x)
         y_indices = torch.argmax(y, dim=1)
         
         logits = self.ema_generator(x)[0]
