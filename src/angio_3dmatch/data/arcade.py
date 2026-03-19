@@ -8,7 +8,7 @@ from monai.data import Dataset
 from monai.data import MetaTensor
 
 
-CORONARY_20_IDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21]
+CORONARY_20_IDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25]
 
 
 class LoadARCADECOCOd(MapTransform):
@@ -16,6 +16,14 @@ class LoadARCADECOCOd(MapTransform):
         super().__init__(keys)
         self.coco = COCO(annotation_file)
         self.target_segments = target_segments
+
+        print("\n--- COCO Category Mapping ---")
+        categories = self.coco.loadCats(self.coco.getCatIds())
+        self.category_map = {cat['id']: cat['name'] for cat in categories}
+        for cat_id, cat_name in self.category_map.items():
+            print(f"Category ID: {cat_id}  ->  Name: {cat_name}")
+        print("-----------------------------\n")
+
 
     def __call__(self, data):
         d = dict(data)

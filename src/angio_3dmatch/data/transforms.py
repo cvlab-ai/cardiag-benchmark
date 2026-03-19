@@ -42,8 +42,8 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
     ]
 
-    if stage == "train":
-        nodes.append(GaussianSmoothD(keys=["label"], sigma=1.0))
+    # if stage == "train":
+    #     nodes.append(GaussianSmoothD(keys=["label"], sigma=1.0))
     nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"]))
     return Compose(nodes)
 

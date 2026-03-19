@@ -115,7 +115,7 @@ class MultiMarginProxyAnchor(nn.Module):
 
 
 class UNetModule(pl.LightningModule):
-    def __init__(self, lam=1.0, lr_g=5e-4, lr_d=1e-5):
+    def __init__(self, lam=1.0, lr_g=1e-3, lr_d=1e-5):
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
