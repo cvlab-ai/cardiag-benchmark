@@ -134,7 +134,7 @@ class UNetModule(pl.LightningModule):
         
         self.cldice_loss = SoftclDiceLoss()
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
-        self.focal_loss = FocalLoss()
+        self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
         self.supcon_loss = losses.SupConLoss(temperature=0.1)
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
@@ -247,7 +247,7 @@ class UNetModule(pl.LightningModule):
         loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
         
         l_bgs = self.bgs_loss(logits, y_indices)
-        # l_focal = self.focal_loss(logits, y_indices.unsqueeze(1))
+        l_focal = self.focal_loss(logits, y)
         l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
@@ -262,6 +262,7 @@ class UNetModule(pl.LightningModule):
         self.log_dict({
             "train/loss_g": loss_g, 
             "train/dice": l_dice,
+            "train/focal": l_focal,
             "train/cldice": l_cldice,
             "train/bgs": l_bgs,
             "train/adv": loss_g_adv,

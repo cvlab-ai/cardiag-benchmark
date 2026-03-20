@@ -26,11 +26,26 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         LoadARCADECOCOd(keys=["label", "binary_mask"], 
                         annotation_file=str(ann_path)),
         
+        # Initial orientation fix
         Rotate90d(keys=["label", "binary_mask"], k=3, spatial_axes=(0, 1)),
         Flipd(keys=["label", "binary_mask"], spatial_axis=1), 
         
         LoadImaged(keys=["image"]),
         EnsureChannelFirstd(keys=["image"]),
+    ]
+
+    if stage == "train":
+        nodes.append(
+            RandRotated(
+                keys=["image", "label", "binary_mask"],
+                range_x=0.3,
+                prob=0.5,
+                mode=["bilinear", "nearest", "nearest"],
+                padding_mode="zeros"
+            ),
+        )
+
+    nodes.extend([
         ManualGrayscale(keys=["image"]), 
         ScaleIntensityd(keys=["image", "binary_mask"]),
         ArterySideIndicatord(
@@ -39,11 +54,8 @@ def get_transforms(data_dir: Path, stage: str = "train"):
             right_artery_ids=[1, 2, 3, 4, 5]
         ),
         ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
-    ]
-
-    # if stage == "train":
-    #     nodes.append(GaussianSmoothD(keys=["label"], sigma=1.0))
-    nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"]))
+        ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"])
+    ])
     return Compose(nodes)
 
 def get_train_transforms(data_dir: Path):
