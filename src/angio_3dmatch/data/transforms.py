@@ -5,7 +5,7 @@ from monai.transforms import (
     RandRotated, ToTensord, EnsureChannelFirstd, MapTransform,
     Rotate90d, Flipd, GaussianSmoothD
 )
-from .arcade import LoadARCADECOCOd, ArterySideIndicatord, CORONARY_20_IDS
+from .arcade import LoadARCADECOCOd, ArterySideIndicatord
 
 
 class ManualGrayscale(MapTransform):
@@ -24,8 +24,7 @@ def get_transforms(data_dir: Path, stage: str = "train"):
 
     nodes = [
         LoadARCADECOCOd(keys=["label", "binary_mask"], 
-                        annotation_file=str(ann_path), 
-                        target_segments=CORONARY_20_IDS),
+                        annotation_file=str(ann_path)),
         
         Rotate90d(keys=["label", "binary_mask"], k=3, spatial_axes=(0, 1)),
         Flipd(keys=["label", "binary_mask"], spatial_axis=1), 
@@ -37,7 +36,7 @@ def get_transforms(data_dir: Path, stage: str = "train"):
         ArterySideIndicatord(
             keys=["side"],
             label_key="label",
-            right_artery_ids=[1, 2, 3, 4, 20, 21]
+            right_artery_ids=[1, 2, 3, 4, 5]
         ),
         ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
     ]

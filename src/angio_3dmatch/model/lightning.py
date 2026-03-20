@@ -120,13 +120,14 @@ class UNetModule(pl.LightningModule):
         self.save_hyperparameters()
         self.automatic_optimization = False
         self.embedding_dim=64
+        self.num_classes = 18
         
         self.generator = DeepLabGenerator() 
-        self.discriminator = UCNetDiscriminator(in_channels=24)
+        self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
-            [0, 1, 2, 3, 4, 5, 6, 13, 16, 19],         # EASY
-            [0, 7, 8, 9, 20],                          # SEMI
-            [0, 10, 11, 12, 14, 15, 17, 18]            # HARD
+            [0, 1, 2, 3, 4, 7, 8, 12, 15, 16],
+            [0, 5, 9, 10],
+            [0, 6, 11, 13, 14]
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
@@ -134,9 +135,9 @@ class UNetModule(pl.LightningModule):
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
         # self.supcon_loss = MultiMarginProxyAnchor(num_classes=21, embedding_size=self.embedding_dim)
         self.supcon_loss = losses.SupConLoss(temperature=0.1)
-        self.val_f1 = MulticlassF1Score(num_classes=21, average='weighted', ignore_index=0)
-        self.val_f1_macro = MulticlassF1Score(num_classes=21, average='macro', ignore_index=0)
-        self.val_f1_perclass = MulticlassF1Score(num_classes=21, average=None)
+        self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
+        self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
+        self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
 
         self.ema_generator = DeepLabGenerator()
         self.ema_generator.load_state_dict(self.generator.state_dict())
@@ -209,7 +210,6 @@ class UNetModule(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         x, y = batch["conditioned_input"], batch["label"]
-        # x = self._append_coords(x)
         y_indices = torch.argmax(y, dim=1)
         
         opt_g, opt_d = self.optimizers()
