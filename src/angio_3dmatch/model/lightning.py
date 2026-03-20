@@ -8,7 +8,7 @@ import copy
 import torch.nn.utils.spectral_norm as spectral_norm
 
 from monai.networks.nets import UNet
-from monai.losses import DiceLoss, SoftclDiceLoss
+from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss
 from torchmetrics.classification import MulticlassF1Score 
 from .deeplab import DeepLabGenerator
 from .contrastive import *
@@ -120,35 +120,36 @@ class UNetModule(pl.LightningModule):
         self.save_hyperparameters()
         self.automatic_optimization = False
         self.embedding_dim=64
-        self.num_classes = 18
+        self.num_classes = 16 + 1 # fg + bg
         
-        self.generator = DeepLabGenerator() 
+        self.generator = DeepLabGenerator(out_classes=self.num_classes) 
         self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
-            # [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
-            [0, 1, 2, 3, 4, 5],
-            [0, 6, 7, 8, 9, 12],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
             [0, 10, 14, 15],
-            [0, 11, 17],
-            # [0, 11, 13, 16, 17],
-            [0, 13, 16]# <- worst!
+            [0, 11, 13, 16],
+            # [13, 16] <- worst!
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
         self.cldice_loss = SoftclDiceLoss()
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
-        # self.supcon_loss = MultiMarginProxyAnchor(num_classes=21, embedding_size=self.embedding_dim)
+        self.focal_loss = FocalLoss()
         self.supcon_loss = losses.SupConLoss(temperature=0.1)
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
 
-        self.ema_generator = DeepLabGenerator()
+        self.ema_generator = DeepLabGenerator(out_classes=self.num_classes)
         self.ema_generator.load_state_dict(self.generator.state_dict())
         for param in self.ema_generator.parameters():
             param.requires_grad = False
         self.register_buffer("ema_step", torch.tensor(0, dtype=torch.long))
         self.ema_decay = 0.999
+        
+        self.cldice_weight = 0.0
+        self.max_cldice_weight = 0.5
+        self.warmup_epochs = 20
 
         self.projections = nn.ModuleDict({
             "feat_low": nn.Sequential(
@@ -246,12 +247,11 @@ class UNetModule(pl.LightningModule):
         loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
         
         l_bgs = self.bgs_loss(logits, y_indices)
-        
+        # l_focal = self.focal_loss(logits, y_indices.unsqueeze(1))
         l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs 
-        #+ 0.1 * l_cldice
+        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs + 0.1 * l_cldice + 0.5 * l_contrastive
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -266,6 +266,13 @@ class UNetModule(pl.LightningModule):
             "train/bgs": l_bgs,
             "train/adv": loss_g_adv,
         }, prog_bar=True)
+
+    def on_train_epoch_start(self):
+        if self.current_epoch < self.warmup_epochs:
+            self.cldice_weight = (self.current_epoch / self.warmup_epochs) * self.max_cldice_weight
+        else:
+            self.cldice_weight = self.max_cldice_weight
+
 
     def validation_step(self, batch, batch_idx):
         self.ema_generator.eval()

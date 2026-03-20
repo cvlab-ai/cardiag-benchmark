@@ -14,7 +14,7 @@ ANATOMY_GROUPS = {
     "Main_Left": [6],
     "LAD": [7, 8, 9, 10],
     "LCX": [11, 12, 13, 14],
-    "Left_Distals": [9, 10, 12, 13, 14, 16, 17]
+    "Left_Distals": [9, 10, 12, 13, 14, 16]
 }
 
 
@@ -40,9 +40,9 @@ class LoadARCADECOCOd(MapTransform):
             15: 14, 24: 14,
             # copy: 16
             16: 15,
-            19: 16,
+            # 19: 16,
             # merge: 17, 18, 25
-            17: 17, 18: 17, 25: 17
+            17: 16, 18: 16, 25: 16
         }
         
         self.num_classes = max(self.category_to_channel.values()) + 1
