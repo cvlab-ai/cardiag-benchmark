@@ -128,7 +128,6 @@ class UNetModule(pl.LightningModule):
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
             [0, 10, 14, 15],
             [0, 11, 13, 16],
-            # [13, 16] <- worst!
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         

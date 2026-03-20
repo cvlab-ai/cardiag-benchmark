@@ -3,7 +3,7 @@ from pathlib import Path
 from monai.transforms import (
     Compose, LoadImaged, ScaleIntensityd, ConcatItemsd, 
     RandRotated, ToTensord, EnsureChannelFirstd, MapTransform,
-    Rotate90d, Flipd, GaussianSmoothD
+    Rotate90d, Flipd, GaussianSmoothD, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
 )
 from .arcade import LoadARCADECOCOd, ArterySideIndicatord
 
@@ -35,15 +35,22 @@ def get_transforms(data_dir: Path, stage: str = "train"):
     ]
 
     if stage == "train":
-        nodes.append(
-            RandRotated(
+        nodes.extend([
+            RandRotated(keys=["image", "label", "binary_mask"], range_x=0.3, prob=0.5, mode=["bilinear", "nearest", "nearest"]),
+            Rand2DElasticd(keys=["image", "label", "binary_mask"], spacing=(40, 40), magnitude_range=(1, 1), prob=0.2, mode=["bilinear", "nearest", "nearest"]),
+            RandAdjustContrastd(keys=["image"], prob=0.5, gamma=(0.7, 1.5)),
+            RandGaussianNoised(keys=["image"], prob=0.2),
+            RandZoomd(
                 keys=["image", "label", "binary_mask"],
-                range_x=0.3,
                 prob=0.5,
+                min_zoom=0.8,
+                max_zoom=1.2,
                 mode=["bilinear", "nearest", "nearest"],
-                padding_mode="zeros"
-            ),
-        )
+                padding_mode="constant", 
+                constant_values=0
+            )
+        ])
+
 
     nodes.extend([
         ManualGrayscale(keys=["image"]), 
