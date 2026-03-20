@@ -13,7 +13,7 @@ from torchmetrics.classification import MulticlassF1Score
 from .deeplab import DeepLabGenerator
 from .contrastive import *
 from pytorch_metric_learning import losses
-
+from ..data.arcade import ANATOMY_GROUPS
 
 class UCNetDiscriminator(nn.Module):
     def __init__(self, in_channels=24): 
@@ -125,9 +125,13 @@ class UNetModule(pl.LightningModule):
         self.generator = DeepLabGenerator() 
         self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
-            [0, 1, 2, 3, 4, 7, 8, 12, 15, 16],
-            [0, 5, 9, 10],
-            [0, 6, 11, 13, 14]
+            # [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
+            [0, 1, 2, 3, 4, 5],
+            [0, 6, 7, 8, 9, 12],
+            [0, 10, 14, 15],
+            [0, 11, 17],
+            # [0, 11, 13, 16, 17],
+            [0, 13, 16]# <- worst!
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
@@ -246,7 +250,8 @@ class UNetModule(pl.LightningModule):
         l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = (loss_g_adv * 0.05) + (l_dice + l_bgs) * self.hparams.lam + 0.1 * l_cldice + 0.5 * l_contrastive
+        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs 
+        #+ 0.1 * l_cldice
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -281,7 +286,7 @@ class UNetModule(pl.LightningModule):
         self.log("val/dice", val_dice, on_epoch=True, prog_bar=True)
         self.log("val/f1", self.val_f1, on_epoch=True)
         self.log("val/f1_macro", self.val_f1_macro, on_epoch=True)
-        if batch_idx == 0 and self.current_epoch % 5 == 0:
+        if batch_idx == 0:
             orig_img = batch.get("image", x)[:, 0:1]
             per_class_scores = self.val_f1_perclass.compute()
             for i, score in enumerate(per_class_scores):
@@ -289,11 +294,19 @@ class UNetModule(pl.LightningModule):
                 self.log(f"val/per_class_f1/cls_{i-1}", score)
             self.val_f1_perclass.reset()
 
-            def get_side(ix):
-                return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
-            self._visualize_overlay(orig_img[0], y[0], preds[0], get_side(0))
-            self._visualize_overlay(orig_img[1], y[1], preds[1], get_side(1))
-            self._visualize_overlay(orig_img[2], y[2], preds[2], get_side(2))
+            for group_name, channels in ANATOMY_GROUPS.items():
+                valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
+                
+                if valid_scores:
+                    group_f1 = torch.stack(valid_scores).mean()
+                    self.log(f"val/grouped_f1/{group_name}", group_f1)
+
+            if self.current_epoch % 5 == 0:
+                def get_side(ix):
+                    return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
+                self._visualize_overlay(orig_img[0], y[0], preds[0], get_side(0))
+                self._visualize_overlay(orig_img[1], y[1], preds[1], get_side(1))
+                self._visualize_overlay(orig_img[2], y[2], preds[2], get_side(2))
 
 
     def _visualize_overlay(self, img, gt, pred, side):

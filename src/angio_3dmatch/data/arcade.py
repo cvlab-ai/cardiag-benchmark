@@ -9,6 +9,15 @@ from monai.data import MetaTensor
 from pathlib import Path
 
 
+ANATOMY_GROUPS = {
+    "RCA": [1, 2, 3, 4, 5],
+    "Main_Left": [6],
+    "LAD": [7, 8, 9, 10],
+    "LCX": [11, 12, 13, 14],
+    "Left_Distals": [9, 10, 12, 13, 14, 16, 17]
+}
+
+
 class LoadARCADECOCOd(MapTransform):
     def __init__(self, keys, annotation_file):
         super().__init__(keys)
@@ -32,7 +41,7 @@ class LoadARCADECOCOd(MapTransform):
             # copy: 16
             16: 15,
             19: 16,
-            # merge: 17, 18, 19
+            # merge: 17, 18, 25
             17: 17, 18: 17, 25: 17
         }
         
