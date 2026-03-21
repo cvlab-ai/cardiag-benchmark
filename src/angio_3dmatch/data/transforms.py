@@ -6,6 +6,7 @@ from monai.transforms import (
     Rotate90d, Flipd, GaussianSmoothD, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
 )
 from .arcade import LoadARCADECOCOd, ArterySideIndicatord
+from .vesselness import VesselnessFilterd
 
 
 class ManualGrayscale(MapTransform):
@@ -55,13 +56,15 @@ def get_transforms(data_dir: Path, stage: str = "train"):
     nodes.extend([
         ManualGrayscale(keys=["image"]), 
         ScaleIntensityd(keys=["image", "binary_mask"]),
+        VesselnessFilterd(keys=["image"], filter_type="frangi", sigmas=(1, 2, 3), black_ridges=False),
         ArterySideIndicatord(
             keys=["side"],
             label_key="label",
             right_artery_ids=[1, 2, 3, 4, 5]
         ),
-        ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
-        ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"])
+        ToTensord(keys=["image", "image_vesselness", "side"]),
+        ConcatItemsd(keys=["image", "image_vesselness", "side"], name="conditioned_input"),
+        ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask", "image_vesselness"])
     ])
     return Compose(nodes)
 
