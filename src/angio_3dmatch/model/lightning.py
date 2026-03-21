@@ -81,6 +81,41 @@ class BalancedGroupSoftmaxLoss(nn.Module):
         return loss / max(valid_groups, 1)
 
 
+
+def get_coronary_adjacency_matrix(num_classes=17):
+    adj = torch.ones((num_classes, num_classes))
+    
+    def add(i, j):
+        adj[i,j] = 0
+        adj[j,i] = 0
+
+    adj.fill_diagonal_(0)
+    for i in range(num_classes):
+        adj[i, 0] = 0.0
+        adj[0, i] = 0.0
+
+    add(1, 2); add(2, 3); add(3, 4); add(4, 5); add(3, 5) # RCA
+    add(6, 7); add(6, 12); add(6, 13) # LM neighbors
+    add(12, 13); add(12, 15); add(12, 14); add(15, 16) # LCX
+    add(7, 10); add(7, 8); add(8, 10); add(8, 11); add(8, 9); add(9, 11) # LAD
+    return adj
+
+
+class SoftAdjacencyLoss(nn.Module):
+    def __init__(self, adj_matrix):
+        super().__init__()
+        self.register_buffer("adj", adj_matrix)
+
+    def forward(self, probs):
+        neighbors = F.max_pool2d(probs, kernel_size=3, stride=1, padding=1)
+        b, c, h, w = probs.shape
+        p = probs.view(b, c, -1)
+        n = neighbors.view(b, c, -1)
+        co_occurrence = torch.bmm(p, n.transpose(1, 2))
+        loss = (co_occurrence * self.adj.unsqueeze(0)).sum() 
+        return (loss / (b * h * w)) * 10.0
+
+
 class MultiMarginProxyAnchor(nn.Module):
     def __init__(self, num_classes, embedding_size, margin=1.0, alpha=32):
         super().__init__()
@@ -135,6 +170,7 @@ class UNetModule(pl.LightningModule):
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
         self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
         self.supcon_loss = losses.SupConLoss(temperature=0.1)
+        self.adj_loss = SoftAdjacencyLoss(get_coronary_adjacency_matrix())
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
@@ -248,9 +284,12 @@ class UNetModule(pl.LightningModule):
         l_bgs = self.bgs_loss(logits, y_indices)
         l_focal = self.focal_loss(logits, y)
         l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
+        # l_adj = self.adj_loss(probs)
+
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
 
-        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs + 0.1 * l_cldice + 0.5 * l_contrastive
+        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs + self.cldice_weight * l_cldice + 0.5 * l_contrastive 
+        # + l_adj
         
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -265,13 +304,14 @@ class UNetModule(pl.LightningModule):
             "train/cldice": l_cldice,
             "train/bgs": l_bgs,
             "train/adv": loss_g_adv,
+            # "train/adj": l_adj
         }, prog_bar=True)
 
     def on_train_epoch_start(self):
         if self.current_epoch < self.warmup_epochs:
-            self.cldice_weight = (self.current_epoch / self.warmup_epochs) * self.max_cldice_weight
+            self.cldice_weight = (self.current_epoch / self.warmup_epochs) * self.max_cldice_weight + 0.1
         else:
-            self.cldice_weight = self.max_cldice_weight
+            self.cldice_weight = self.max_cldice_weight + 0.1
 
 
     def validation_step(self, batch, batch_idx):
@@ -348,10 +388,11 @@ class UNetModule(pl.LightningModule):
         plt.close()
 
     def configure_optimizers(self):
-        opt_g = torch.optim.Adam(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
+        opt_g = torch.optim.AdamW(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
         opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
         
-        sch_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=50, eta_min=1e-6)
+        sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(opt_g, T_0=20, T_mult=1, eta_min=1e-6)
+        # sch_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=50, eta_min=1e-6)
         sch_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=50, eta_min=1e-7)
 
         return [opt_g, opt_d], [sch_g, sch_d]
