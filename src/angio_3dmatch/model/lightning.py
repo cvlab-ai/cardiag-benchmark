@@ -8,7 +8,7 @@ import copy
 import torch.nn.utils.spectral_norm as spectral_norm
 
 from monai.networks.nets import UNet
-from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss
+from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss, TverskyLoss
 from torchmetrics.classification import MulticlassF1Score 
 from .deeplab import DeepLabGenerator
 from .contrastive import *
@@ -155,14 +155,14 @@ class UNetModule(pl.LightningModule):
         self.save_hyperparameters()
         self.automatic_optimization = False
         self.embedding_dim=64
-        self.num_classes = 16 + 1 # fg + bg
+        self.num_classes = 15 + 1 # fg + bg
         
         self.generator = DeepLabGenerator(out_classes=self.num_classes) 
         self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
-            [0, 10, 14, 15],
-            [0, 11, 13, 16],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],
+            [0, 10, 13, 14],
+            [0, 12, 15],
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
@@ -314,6 +314,9 @@ class UNetModule(pl.LightningModule):
             self.cldice_weight = self.max_cldice_weight + 0.1
 
 
+    def on_validation_epoch_start(self):
+        self.val_worst_cases = []
+
     def validation_step(self, batch, batch_idx):
         self.ema_generator.eval()
         x, y = batch["conditioned_input"], batch["label"]
@@ -353,8 +356,40 @@ class UNetModule(pl.LightningModule):
                     return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
                 self._visualize_overlay(orig_img[0], y[0], preds[0], get_side(0))
                 self._visualize_overlay(orig_img[1], y[1], preds[1], get_side(1))
-                self._visualize_overlay(orig_img[2], y[2], preds[2], get_side(2))
+                self._visualize_overlay(orig_img[2], y[2], preds[2], get_side(2))    
+                for rank, (score, img, gt, pred, side) in enumerate(self.val_worst_cases):
+                    title_suffix = f"(Rank {rank+1} Worst - Dice: {score:.3f})"
+                    self._visualize_overlay(img, gt, pred, side, title_suffix)
 
+        # WORST CASES
+        orig_img = batch.get("image", x)[:, 0:1]
+        for i in range(x.size(0)):
+            p = pred_indices[i]
+            g = y_indices[i]
+            
+            fg_mask_g = g > 0
+            fg_mask_p = p > 0
+            
+            intersection = (p[fg_mask_g] == g[fg_mask_g]).sum().float()
+            union = fg_mask_p.sum() + fg_mask_g.sum() + 1e-8
+            sample_dice = (2.0 * intersection / union).item()
+            
+            side_str = "left" if batch["side"][i, 0, 0, 0] == 0 else "right"
+            
+            self.val_worst_cases.append((
+                sample_dice, 
+                orig_img[i].cpu().clone(), 
+                y[i].cpu().clone(), 
+                preds[i].cpu().clone(), 
+                side_str
+            ))
+            
+        self.val_worst_cases.sort(key=lambda item: item[0])
+        self.val_worst_cases = self.val_worst_cases[:3]
+
+
+
+       
 
     def _visualize_overlay(self, img, gt, pred, side):
         img_np = img[0].cpu().numpy()
