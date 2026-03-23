@@ -36,6 +36,7 @@ class ClassicalSegmentationModule(pl.LightningModule):
         self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average="weighted", ignore_index=0)
         self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average="macro", ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
+        self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
 
     def on_validation_epoch_start(self):
         self.val_worst_cases = []
@@ -45,11 +46,15 @@ class ClassicalSegmentationModule(pl.LightningModule):
         y_indices = torch.argmax(y, dim=1)
 
         logits = self.model(x)[0]
-        loss = F.cross_entropy(logits, y_indices)
+        loss_ce = F.cross_entropy(logits, y_indices)
+        loss_dice = self.dice_loss(logits, y)
+        loss = loss_ce + loss_dice
 
         self.log_dict(
             {
                 "train/loss": loss,
+                "train/ce": loss_ce,
+                "train/dice": loss_dice,
             },
             prog_bar=True,
             on_step=True,
