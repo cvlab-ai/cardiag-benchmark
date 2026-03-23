@@ -51,7 +51,7 @@ VARIANTS = {
 for variant, cfg in VARIANTS.items():
     dm = ARCADEDataModule("data/arcade_challenge_datasets")
     model = train_with_clearml(
-        f"semantic_segmentation ({variant})",
+        f"semantic_segmentation (ablation: {variant})",
         GeoCoroModule(cfg=cfg),
         dm,
         trainer_args()
