@@ -12,8 +12,9 @@ def trainer_args():
     parser.add_argument('--lr', type=float, default=1e-5, help='Learning rate')
     parser.add_argument('--save_every_n_epochs', type=int, default=20, help='Saving frequency')
     parser.add_argument('--batch_size', type=int, default=4)
-    parser.add_argument('--data_path', type=str, default="/home/shared/embeddings_dataset")
-    return parser.parse_args()
+    parser.add_argument('--data_path', type=str, default="/home/shared/embeddings_dataset/arcade_challenge_datasets")
+    args, _ = parser.parse_known_args()
+    return args
 
 
 def train_with_clearml(task_name, *args, tags=None):
