@@ -10,7 +10,8 @@ def trainer_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--max_epochs', type=int, default=100, help='Number of training epochs')
     parser.add_argument('--save_every_n_epochs', type=int, default=20, help='Saving frequency')
-    return parser.parse_args()
+    args, _ = parser.parse_known_args()
+    return args
 
 
 def train_with_clearml(task_name, *args, tags=None):

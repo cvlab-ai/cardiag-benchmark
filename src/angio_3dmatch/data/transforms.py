@@ -19,9 +19,12 @@ class ManualGrayscale(MapTransform):
         return d
 
 def get_transforms(data_dir: Path, stage: str = "train"):
-    ann_path = (data_dir / "dataset_phase_1/segmentation_dataset/seg_train/annotations/seg_train.json" 
-                if stage == "train" else 
-                data_dir / "dataset_phase_1/segmentation_dataset/seg_val/annotations/seg_val.json")
+    if stage == "train":
+        ann_path = data_dir / "dataset_phase_1/segmentation_dataset/seg_train/annotations/seg_train.json"
+    elif stage == "test":
+        ann_path = data_dir / "dataset_final_phase/test_case_segmentation/annotations/instances_default.json"
+    else:
+        ann_path = data_dir / "dataset_phase_1/segmentation_dataset/seg_val/annotations/seg_val.json"
 
     nodes = [
         LoadARCADECOCOd(keys=["label", "binary_mask"], 
@@ -74,3 +77,7 @@ def get_train_transforms(data_dir: Path):
 
 def get_val_transforms(data_dir: Path):
     return get_transforms(data_dir, "val")
+
+
+def get_test_transforms(data_dir: Path):
+    return get_transforms(data_dir, "test")
