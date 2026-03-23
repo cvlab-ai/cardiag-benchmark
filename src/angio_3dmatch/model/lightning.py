@@ -174,15 +174,25 @@ class GeoCoroModule(pl.LightningModule):
         
         if self.cfg.model == "deeplab":
             self.generator = DeepLabGenerator(out_classes=self.num_classes) 
+            self.ema_generator = DeepLabGenerator(out_classes=self.num_classes)
+            self.ema_generator.load_state_dict(self.generator.state_dict())
         elif self.cfg.model == "unet":
+            unet_params = {
+                "spatial_dims":2,
+                "in_channels":3,
+                "out_channels": self.num_classes,
+                "channels": (64, 128, 256, 512, 1024),
+                "strides": (2, 2, 2, 2),
+                "num_res_units": 2,
+            }
             self.generator = UNet(
-                spatial_dims=2,
-                in_channels=3,
-                out_channels=self.num_classes,
-                channels=(64, 128, 256, 512, 1024),
-                strides=(2, 2, 2, 2),
-                num_res_units=2,
+                **unet_params
             )
+            self.ema_generator = UNet(
+                **unet_params
+            )
+            if self.cfg.use_ctrs_loss:
+                raise ValueError("Model type unet is not compatible with contrastive loss")
         else:
             raise ValueError(f"Unsupported model architecture: {self.cfg.model}")
 
@@ -206,8 +216,7 @@ class GeoCoroModule(pl.LightningModule):
         self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
 
-        self.ema_generator = DeepLabGenerator(out_classes=self.num_classes)
-        self.ema_generator.load_state_dict(self.generator.state_dict())
+       
         for param in self.ema_generator.parameters():
             param.requires_grad = False
         self.register_buffer("ema_step", torch.tensor(0, dtype=torch.long))
@@ -297,8 +306,10 @@ class GeoCoroModule(pl.LightningModule):
         if batch_idx % 4 == 0 and self.cfg.use_adv:
             self.toggle_optimizer(opt_d)
             with torch.no_grad():
-                fake_y = F.softmax(self.generator(x)[0], dim=1)
-            
+                if self.cfg.model == "deeplab":
+                    fake_y = F.softmax(self.generator(x)[0], dim=1)
+                else:
+                    fake_y = F.softmax(self.generator(x), dim=1)
             pred_real = self.discriminator(x, y)
             pred_fake = self.discriminator(x, fake_y)
             loss_d_real = F.binary_cross_entropy_with_logits(pred_real, torch.full_like(pred_real, 0.9))
@@ -314,7 +325,10 @@ class GeoCoroModule(pl.LightningModule):
 
         self.toggle_optimizer(opt_g)
         
-        logits, features = self.generator(x)
+        if self.cfg.model == "deeplab":
+            logits, features = self.generator(x)
+        else:
+            logits = self.generator(x)
         probs = F.softmax(logits, dim=1) 
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
         loss_g = l_dice
@@ -361,7 +375,10 @@ class GeoCoroModule(pl.LightningModule):
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
         
-        logits = self.ema_generator(x)[0]
+        if self.cfg.model == "deeplab":
+            logits = self.ema_generator(x)[0]
+        else:
+            logits = self.ema_generator(x)
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
         
@@ -430,7 +447,10 @@ class GeoCoroModule(pl.LightningModule):
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
 
-        logits = self.ema_generator(x)[0]
+        if self.cfg.model == "deeplab":
+            logits = self.ema_generator(x)[0]
+        else:
+            logits = self.ema_generator(x)
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
 

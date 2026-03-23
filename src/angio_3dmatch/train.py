@@ -15,8 +15,10 @@ def trainer_args():
 
 
 def train_with_clearml(task_name, *args, tags=None):
-    Task.init(task_name=task_name, project_name="segment", tags=tags)
-    return train(task_name, *args)
+    task = Task.init(task_name=task_name, project_name="segment", tags=tags)
+    model = train(task_name, *args)
+    task.close()
+    return model
 
 
 def train(task_name, model, dm, args):
