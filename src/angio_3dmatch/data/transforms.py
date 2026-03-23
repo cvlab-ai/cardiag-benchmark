@@ -56,7 +56,7 @@ def get_transforms(data_dir: Path, stage: str = "train"):
     nodes.extend([
         ManualGrayscale(keys=["image"]), 
         ScaleIntensityd(keys=["image", "binary_mask"]),
-        VesselnessFilterd(keys=["image"], filter_type="frangi", sigmas=(1, 2, 3), black_ridges=False),
+        VesselnessFilterd(keys=["image"], filter_type="sato", sigmas=(1, 3), black_ridges=True),
         ArterySideIndicatord(
             keys=["side"],
             label_key="label",

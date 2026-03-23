@@ -4,7 +4,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 class RRTDataset(Dataset):
-    def __init__(self, num_samples=1000, img_size=512, max_classes=17):
+    def __init__(self, num_samples=1000, img_size=512, max_classes=16):
         self.num_samples = num_samples
         self.img_size = img_size
         self.max_classes = max_classes
@@ -109,9 +109,10 @@ class RRTDataset(Dataset):
         label_tensor.scatter_(0, label_mask_t.unsqueeze(0), 1.0)
         
         img_tensor = torch.from_numpy(img).unsqueeze(0)
-        img_tensor.repeat(3, 1, 1)
+        img_tensor = img_tensor.repeat(3, 1, 1)
         
         return {
             "conditioned_input": img_tensor,
-            "label": label_tensor
+            "label": label_tensor,
+            "side": torch.ones_like(img_tensor)
         }
