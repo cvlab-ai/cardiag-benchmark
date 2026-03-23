@@ -174,6 +174,9 @@ class UNetModule(pl.LightningModule):
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
+        self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
+        self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
+        self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
 
         self.ema_generator = DeepLabGenerator(out_classes=self.num_classes)
         self.ema_generator.load_state_dict(self.generator.state_dict())
@@ -386,6 +389,44 @@ class UNetModule(pl.LightningModule):
             
         self.val_worst_cases.sort(key=lambda item: item[0])
         self.val_worst_cases = self.val_worst_cases[:3]
+
+    def test_step(self, batch, batch_idx):
+        self.ema_generator.eval()
+        x, y = batch["conditioned_input"], batch["label"]
+        y_indices = torch.argmax(y, dim=1)
+
+        logits = self.ema_generator(x)[0]
+        preds = F.softmax(logits, dim=1)
+        pred_indices = torch.argmax(preds, dim=1)
+
+        self.test_f1.update(pred_indices, y_indices)
+        self.test_f1_macro.update(pred_indices, y_indices)
+        self.test_f1_perclass.update(pred_indices, y_indices)
+
+        test_dice = self.dice_loss(logits, y)
+
+        self.log("test/dice", test_dice, on_epoch=True, prog_bar=True)
+        self.log("test/f1", self.test_f1, on_epoch=True)
+        self.log("test/f1_macro", self.test_f1_macro, on_epoch=True)
+
+    def on_test_epoch_end(self):
+        per_class_scores = self.test_f1_perclass.compute()
+
+        for i, score in enumerate(per_class_scores):
+            if i == 0:
+                continue
+            self.log(f"test/per_class_f1/cls_{i - 1}", score)
+
+        for group_name, channels in ANATOMY_GROUPS.items():
+            valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
+
+            if valid_scores:
+                group_f1 = torch.stack(valid_scores).mean()
+                self.log(f"test/grouped_f1/{group_name}", group_f1)
+
+        self.test_f1.reset()
+        self.test_f1_macro.reset()
+        self.test_f1_perclass.reset()
 
 
 
