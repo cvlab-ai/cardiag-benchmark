@@ -316,7 +316,6 @@ class GeoCoroModule(pl.LightningModule):
         
         logits, features = self.generator(x)
         probs = F.softmax(logits, dim=1) 
-
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
         loss_g = l_dice
         log_metrics = {"train/dice": l_dice}
@@ -332,7 +331,7 @@ class GeoCoroModule(pl.LightningModule):
             log_metrics["train/bgs"] = l_bgs
         if self.cfg.use_cldice:
             l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
-            loss_g += l_cldice * self.cldice_weight
+            loss_g += l_cldice * 0.1
             log_metrics["train/cldice"] = l_cldice
         if self.cfg.use_ctrs_loss:
             l_contrastive= self.contrastive_loss(features, y)
