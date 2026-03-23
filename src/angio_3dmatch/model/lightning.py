@@ -14,6 +14,9 @@ from .deeplab import DeepLabGenerator
 from .contrastive import *
 from pytorch_metric_learning import losses
 from ..data.arcade import ANATOMY_GROUPS
+from dataclasses import dataclass
+from typing import Literal
+
 
 class UCNetDiscriminator(nn.Module):
     def __init__(self, in_channels=24): 
@@ -149,15 +152,40 @@ class MultiMarginProxyAnchor(nn.Module):
         return torch.log(1 + pos_loss) + torch.log(1 + neg_loss)
 
 
-class UNetModule(pl.LightningModule):
-    def __init__(self, lam=1.0, lr_g=1e-3, lr_d=1e-5):
+@dataclass
+class GeoCoroConfig:
+    use_ctrs_loss: bool = True
+    use_bgs: bool = True
+    use_vesselness: bool = True
+    use_cldice: bool = True
+    use_adv: bool = True
+    use_side: bool = True
+    model: Literal["deeplab", "unet"] = "deeplab"
+
+
+class GeoCoroModule(pl.LightningModule):
+    def __init__(self, lam=1.0, lr_g=1e-3, lr_d=1e-5, cfg=GeoCoroConfig()):
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
         self.embedding_dim=64
         self.num_classes = 15 + 1 # fg + bg
+        self.cfg = cfg
         
-        self.generator = DeepLabGenerator(out_classes=self.num_classes) 
+        if self.cfg.model == "deeplab":
+            self.generator = DeepLabGenerator(out_classes=self.num_classes) 
+        elif self.cfg.model == "unet":
+            self.generator = UNet(
+                spatial_dims=2,
+                in_channels=3,
+                out_channels=self.num_classes,
+                channels=(64, 128, 256, 512, 1024),
+                strides=(2, 2, 2, 2),
+                num_res_units=2,
+            )
+        else:
+            raise ValueError(f"Unsupported model architecture: {self.cfg.model}")
+
         self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],
@@ -251,13 +279,22 @@ class UNetModule(pl.LightningModule):
                 else:
                     ema_b.copy_(model_b)
 
+    def _prepare_input(self, batch):
+        x = batch["conditioned_input"].clone()
+        if not self.cfg.use_vesselness:
+            x[:, 1:2, :, :] = x[:, 0:1, :, :]
+        if not self.cfg.use_side:
+            x[:, 2:3, :, :] = x[:, 0:1, :, :]
+        return x, batch["label"]
+
+
     def training_step(self, batch, batch_idx):
-        x, y = batch["conditioned_input"], batch["label"]
+        x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
         
         opt_g, opt_d = self.optimizers()
 
-        if batch_idx % 4 == 0:
+        if batch_idx % 4 == 0 and self.cfg.use_adv:
             self.toggle_optimizer(opt_d)
             with torch.no_grad():
                 fake_y = F.softmax(self.generator(x)[0], dim=1)
@@ -279,36 +316,36 @@ class UNetModule(pl.LightningModule):
         
         logits, features = self.generator(x)
         probs = F.softmax(logits, dim=1) 
-        l_contrastive= self.contrastive_loss(features, y)
-
-        pred_fake_g = self.discriminator(x, probs)
-        loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
-        
-        l_bgs = self.bgs_loss(logits, y_indices)
-        l_focal = self.focal_loss(logits, y)
-        l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
-        # l_adj = self.adj_loss(probs)
 
         l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
+        loss_g = l_dice
+        log_metrics = {"train/dice": l_dice}
 
-        loss_g = loss_g_adv * 0.05 + l_dice + l_bgs + self.cldice_weight * l_cldice + 0.5 * l_contrastive 
-        # + l_adj
-        
+        if self.cfg.use_adv:
+            pred_fake_g = self.discriminator(x, probs)
+            loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
+            loss_g += loss_g_adv * 0.05
+            log_metrics["train/adv"] = loss_g_adv
+        if self.cfg.use_bgs:
+            l_bgs = self.bgs_loss(logits, y_indices)
+            loss_g += l_bgs
+            log_metrics["train/bgs"] = l_bgs
+        if self.cfg.use_cldice:
+            l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
+            loss_g += l_cldice * self.cldice_weight
+            log_metrics["train/cldice"] = l_cldice
+        if self.cfg.use_ctrs_loss:
+            l_contrastive= self.contrastive_loss(features, y)
+            loss_g += 0.5 * l_contrastive
+            log_metrics["train/contrastive"] = l_contrastive
+
         opt_g.zero_grad()
         self.manual_backward(loss_g)
         self.configure_gradient_clipping(opt_g, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
         opt_g.step()
         self._update_ema()
         self.untoggle_optimizer(opt_g)
-        self.log_dict({
-            "train/loss_g": loss_g, 
-            "train/dice": l_dice,
-            "train/focal": l_focal,
-            "train/cldice": l_cldice,
-            "train/bgs": l_bgs,
-            "train/adv": loss_g_adv,
-            # "train/adj": l_adj
-        }, prog_bar=True)
+        self.log_dict(log_metrics, prog_bar=True)
 
     def on_train_epoch_start(self):
         if self.current_epoch < self.warmup_epochs:
