@@ -359,8 +359,7 @@ class GeoCoroModule(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         self.ema_generator.eval()
-        x, y = batch["conditioned_input"], batch["label"]
-        # x = self._append_coords(x)
+        x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
         
         logits = self.ema_generator(x)[0]
@@ -429,7 +428,7 @@ class GeoCoroModule(pl.LightningModule):
 
     def test_step(self, batch, batch_idx):
         self.ema_generator.eval()
-        x, y = batch["conditioned_input"], batch["label"]
+        x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
 
         logits = self.ema_generator(x)[0]

@@ -1,7 +1,7 @@
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader, Dataset
 from pathlib import Path
-from .transforms import get_cardiag_transforms
+from .transforms import get_transforms
 
 class CARDIAGDataset(Dataset):
     def __init__(self, data_root, split_file, transform=None):
@@ -32,13 +32,13 @@ class CARDIAGDataModule(pl.LightningDataModule):
         self.train_ds = CARDIAGDataset(
             data_root=self.data_root, 
             split_file="train_split.txt", 
-            transform=get_cardiag_transforms("train")
+            transform=get_transforms("train")
         )
         
         self.test_ds = CARDIAGDataset(
             data_root=self.data_root, 
             split_file="test_split.txt", 
-            transform=get_cardiag_transforms("test")
+            transform=get_transforms("test")
         )
 
     def train_dataloader(self):
