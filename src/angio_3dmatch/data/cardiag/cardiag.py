@@ -1,0 +1,65 @@
+import numpy as np
+import cv2
+from pathlib import Path
+from monai.transforms import MapTransform
+
+
+import numpy as np
+import cv2
+from pathlib import Path
+from monai.transforms import MapTransform
+
+class LoadCARDIAGd(MapTransform):
+    def __init__(self, keys, num_classes=16):
+        super().__init__(keys)
+        self.num_classes = num_classes
+
+        self.class_map = {
+            # copy
+            "01": 1, "02": 2, "03": 3, "04": 4,
+            # merge
+            "16": 5, "16a": 5, "16b": 5, "16c": 5,
+            # copy
+            "05": 6, "06": 7, "07": 8, "08": 9,
+            # merge
+            "09": 10, "09a": 10,
+            # copy
+            "11": 11, "12": 12,
+            # merge
+            "12a": 13, "12b": 13,
+            # copy
+            "13": 14,
+            # merge
+            "14": 15, "14a": 15, "14b": 15
+        }
+
+    def __call__(self, data):
+        d = dict(data)
+        dir_path = Path(d["dir_path"])
+        
+        img = cv2.imread(str(dir_path / "img.png"), cv2.IMREAD_GRAYSCALE)
+        d["image"] = np.expand_dims(img, 0).astype(np.float32) / 255.0 # [1, H, W]
+        
+        bin_path = dir_path / "binary.png"
+        if bin_path.exists():
+            bin_mask = cv2.imread(str(bin_path), cv2.IMREAD_GRAYSCALE)
+        else:
+            bin_mask = np.zeros_like(img)
+        d["binary_mask"] = np.expand_dims(bin_mask > 0, 0).astype(np.float32)
+        
+        label = np.zeros((self.num_classes, img.shape[0], img.shape[1]), dtype=np.float32)
+        
+        for mask_file in dir_path.glob("*.png"):
+            name = mask_file.stem
+            if name in self.class_map:
+                idx = self.class_map[name]
+                mask = cv2.imread(str(mask_file), cv2.IMREAD_GRAYSCALE)
+                current_channel = label[idx] > 0
+                new_mask = mask > 0
+                label[idx] = np.logical_or(current_channel, new_mask).astype(np.float32)
+                
+        fg_mask = np.sum(label[1:], axis=0)
+        label[0] = (fg_mask == 0).astype(np.float32)
+        
+        d["label"] = label
+        return d
