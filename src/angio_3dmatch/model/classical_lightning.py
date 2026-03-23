@@ -11,7 +11,8 @@ from ..data.arcade import ANATOMY_GROUPS
 from .nnunet import ClassicalNNUNet
 from .unet import ClassicalUNet
 from .unetpp import ClassicalUNetPP
-
+from .swin_unetr import ClassicalSwinUNETR
+from .mednext import ClassicalMedNeXt
 
 class ClassicalSegmentationModule(pl.LightningModule):
     def __init__(self, architecture: str = "unet", lr: float = 1e-4):
@@ -26,6 +27,10 @@ class ClassicalSegmentationModule(pl.LightningModule):
             self.model = ClassicalUNetPP(in_channels=3, out_classes=self.num_classes)
         elif self.architecture == "nnunet":
             self.model = ClassicalNNUNet(in_channels=3, out_classes=self.num_classes)
+        elif self.architecture == "swin_unetr":
+            self.model = ClassicalSwinUNETR(in_channels=3, out_classes=self.num_classes)
+        elif self.architecture == "mednext":
+            self.model = ClassicalMedNeXt(in_channels=3, out_classes=self.num_classes)
         else:
             raise ValueError(f"Unsupported architecture: {architecture}")
 

@@ -7,7 +7,7 @@ from angio_3dmatch.train import train_with_clearml, trainer_args
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, default="unet", choices=["unet", "unetpp", "nnunet"])
+    parser.add_argument("--model", type=str, default="unet", choices=["unet", "unetpp", "nnunet", "swin_unetr", "mednext"])
     args, _ = parser.parse_known_args()
     return args
 
