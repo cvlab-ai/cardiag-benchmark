@@ -3,9 +3,10 @@ from pathlib import Path
 from monai.transforms import (
     Compose, LoadImaged, ScaleIntensityd, ConcatItemsd, 
     RandRotated, ToTensord, EnsureChannelFirstd, MapTransform,
-    Rotate90d, Flipd, GaussianSmoothD
+    Rotate90d, Flipd, GaussianSmoothD, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
 )
-from .arcade import LoadARCADECOCOd, ArterySideIndicatord, CORONARY_20_IDS
+from .arcade import LoadARCADECOCOd, ArterySideIndicatord
+from .vesselness import VesselnessFilterd
 
 
 class ManualGrayscale(MapTransform):
@@ -24,27 +25,47 @@ def get_transforms(data_dir: Path, stage: str = "train"):
 
     nodes = [
         LoadARCADECOCOd(keys=["label", "binary_mask"], 
-                        annotation_file=str(ann_path), 
-                        target_segments=CORONARY_20_IDS),
+                        annotation_file=str(ann_path)),
         
+        # Initial orientation fix
         Rotate90d(keys=["label", "binary_mask"], k=3, spatial_axes=(0, 1)),
         Flipd(keys=["label", "binary_mask"], spatial_axis=1), 
         
         LoadImaged(keys=["image"]),
         EnsureChannelFirstd(keys=["image"]),
-        ManualGrayscale(keys=["image"]), 
-        ScaleIntensityd(keys=["image", "binary_mask"]),
-        ArterySideIndicatord(
-            keys=["side"],
-            label_key="label",
-            right_artery_ids=[1, 2, 3, 4, 20, 21]
-        ),
-        ConcatItemsd(keys=["image", "binary_mask", "side"], name="conditioned_input"),
     ]
 
     if stage == "train":
-        nodes.append(GaussianSmoothD(keys=["label"], sigma=1.0))
-    nodes.append(ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask"]))
+        nodes.extend([
+            RandRotated(keys=["image", "label", "binary_mask"], range_x=0.3, prob=0.5, mode=["bilinear", "nearest", "nearest"]),
+            Rand2DElasticd(keys=["image", "label", "binary_mask"], spacing=(40, 40), magnitude_range=(1, 1), prob=0.2, mode=["bilinear", "nearest", "nearest"]),
+            RandAdjustContrastd(keys=["image"], prob=0.5, gamma=(0.7, 1.5)),
+            RandGaussianNoised(keys=["image"], prob=0.2),
+            RandZoomd(
+                keys=["image", "label", "binary_mask"],
+                prob=0.5,
+                min_zoom=0.8,
+                max_zoom=1.2,
+                mode=["bilinear", "nearest", "nearest"],
+                padding_mode="constant", 
+                constant_values=0
+            )
+        ])
+
+
+    nodes.extend([
+        ManualGrayscale(keys=["image"]), 
+        ScaleIntensityd(keys=["image", "binary_mask"]),
+        VesselnessFilterd(keys=["image"], filter_type="sato", sigmas=(1, 3), black_ridges=True),
+        ArterySideIndicatord(
+            keys=["side"],
+            label_key="label",
+            right_artery_ids=[1, 2, 3, 4, 5]
+        ),
+        ToTensord(keys=["image", "image_vesselness", "side"]),
+        ConcatItemsd(keys=["image", "image_vesselness", "side"], name="conditioned_input"),
+        ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask", "image_vesselness"])
+    ])
     return Compose(nodes)
 
 def get_train_transforms(data_dir: Path):
