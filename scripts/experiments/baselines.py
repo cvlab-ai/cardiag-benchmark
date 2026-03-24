@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from typing import Any
+import os
 
 from pytorch_lightning import Trainer
 
@@ -10,10 +11,15 @@ from angio_3dmatch.model.classical_lightning import ClassicalSegmentationModule
 
 DATA_PATH = "data/arcade_challenge_datasets"
 OUTPUT_JSON_PATH = "outputs/eval/baseline_test_metrics.json"
-UNET_CKPT_PATH = None
-UNETPP_CKPT_PATH = None
-NNUNET_CKPT_PATH = None
-DEEPLAB_CKPT_PATH = None
+WEIGHTS_DIR = "/home/shared/ucnet_weights/baselines"
+UNET_CKPT_PATH = os.path.join(WEIGHTS_DIR, "unet.ckpt")
+UNETPP_CKPT_PATH = os.path.join(WEIGHTS_DIR, "unetpp.ckpt")
+NNUNET_CKPT_PATH = os.path.join(WEIGHTS_DIR, "nnunet.ckpt")
+SWINUNETR_CKPT_PATH = os.path.join(WEIGHTS_DIR, "swinunetr.ckpt")
+MEDNEXT_CKPT_PATH = os.path.join(WEIGHTS_DIR, "mednext.ckpt")
+DEEPLAB_CE_DICE_CKPT_PATH = os.path.join(WEIGHTS_DIR, "deeplab_ce_dice.ckpt")
+DEEPLAB_FOCAL_CKPT_PATH = os.path.join(WEIGHTS_DIR, "deeplab_focal.ckpt")
+DEEPLAB_TVERSKY_CKPT_PATH = os.path.join(WEIGHTS_DIR, "deeplab_tversky.ckpt")
 
 
 def run_one(
@@ -48,7 +54,11 @@ def main(
         "unet": UNET_CKPT_PATH,
         "unetpp": UNETPP_CKPT_PATH,
         "nnunet": NNUNET_CKPT_PATH,
-        "deeplab": DEEPLAB_CKPT_PATH,
+        "swinunetr": SWINUNETR_CKPT_PATH,
+        "mednext": MEDNEXT_CKPT_PATH,
+        "deeplab_ce_dice": DEEPLAB_CE_DICE_CKPT_PATH,
+        "deeplab_focal": DEEPLAB_FOCAL_CKPT_PATH,
+        "deeplab_tversky": DEEPLAB_TVERSKY_CKPT_PATH,
     }
     selected = {name: path for name, path in ckpts.items() if path}
 
