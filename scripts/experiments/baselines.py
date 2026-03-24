@@ -13,6 +13,7 @@ OUTPUT_JSON_PATH = "outputs/eval/baseline_test_metrics.json"
 UNET_CKPT_PATH = None
 UNETPP_CKPT_PATH = None
 NNUNET_CKPT_PATH = None
+DEEPLAB_CKPT_PATH = None
 
 
 def run_one(
@@ -47,11 +48,12 @@ def main(
         "unet": UNET_CKPT_PATH,
         "unetpp": UNETPP_CKPT_PATH,
         "nnunet": NNUNET_CKPT_PATH,
+        "deeplab": DEEPLAB_CKPT_PATH,
     }
     selected = {name: path for name, path in ckpts.items() if path}
 
     if not selected:
-        raise ValueError("Set at least one checkpoint path in UNET_CKPT_PATH, UNETPP_CKPT_PATH, or NNUNET_CKPT_PATH")
+        raise ValueError("Set at least one checkpoint path in UNET_CKPT_PATH, UNETPP_CKPT_PATH, NNUNET_CKPT_PATH, or DEEPLAB_CKPT_PATH")
 
     dm = ARCADEDataModule(
         data_root=DATA_PATH,

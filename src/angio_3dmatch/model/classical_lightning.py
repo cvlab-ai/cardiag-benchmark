@@ -4,10 +4,11 @@ import pytorch_lightning as pl
 import torch
 import torch.nn.functional as F
 
-from monai.losses import DiceLoss
+from monai.losses import DiceLoss, FocalLoss, TverskyLoss
 from torchmetrics.classification import MulticlassF1Score
 
 from ..data.arcade import ANATOMY_GROUPS
+from .deeplab import DeepLabGenerator
 from .nnunet import ClassicalNNUNet
 from .unet import ClassicalUNet
 from .unetpp import ClassicalUNetPP
@@ -15,11 +16,12 @@ from .swin_unetr import ClassicalSwinUNETR
 from .mednext import ClassicalMedNeXt
 
 class ClassicalSegmentationModule(pl.LightningModule):
-    def __init__(self, architecture: str = "unet", lr: float = 1e-4):
+    def __init__(self, architecture: str = "unet", lr: float = 1e-4, loss_name: str = "ce_dice"):
         super().__init__()
         self.save_hyperparameters()
         self.num_classes = 15 + 1 # fg + bg
         self.architecture = architecture.lower()
+        self.loss_name = loss_name.lower()
 
         if self.architecture == "unet":
             self.model = ClassicalUNet(in_channels=3, out_classes=self.num_classes)
@@ -31,9 +33,13 @@ class ClassicalSegmentationModule(pl.LightningModule):
             self.model = ClassicalSwinUNETR(in_channels=3, out_classes=self.num_classes)
         elif self.architecture == "mednext":
             self.model = ClassicalMedNeXt(in_channels=3, out_classes=self.num_classes)
+        elif self.architecture == "deeplab":
+            self.model = DeepLabGenerator(in_channels=3, out_classes=self.num_classes)
         else:
             raise ValueError(f"Unsupported architecture: {architecture}")
 
+        if self.loss_name not in {"ce_dice", "focal", "tversky"}:
+            raise ValueError(f"Unsupported loss_name: {loss_name}. Use one of: ce_dice, focal, tversky")
 
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average="weighted", ignore_index=0)
         self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average="macro", ignore_index=0)
@@ -42,6 +48,8 @@ class ClassicalSegmentationModule(pl.LightningModule):
         self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average="macro", ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
+        self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
+        self.tversky_loss = TverskyLoss(softmax=True, batch=True, include_background=False)
 
     def on_validation_epoch_start(self):
         self.val_worst_cases = []
@@ -51,20 +59,42 @@ class ClassicalSegmentationModule(pl.LightningModule):
         y_indices = torch.argmax(y, dim=1)
 
         logits = self.model(x)[0]
-        loss_ce = F.cross_entropy(logits, y_indices)
-        loss_dice = self.dice_loss(logits, y)
-        loss = loss_ce + loss_dice
-
-        self.log_dict(
-            {
-                "train/loss": loss,
-                "train/ce": loss_ce,
-                "train/dice": loss_dice,
-            },
-            prog_bar=True,
-            on_step=True,
-            on_epoch=True,
-        )
+        if self.loss_name == "ce_dice":
+            loss_ce = F.cross_entropy(logits, y_indices)
+            loss_dice = self.dice_loss(logits, y)
+            loss = loss_ce + loss_dice
+            self.log_dict(
+                {
+                    "train/loss": loss,
+                    "train/ce": loss_ce,
+                    "train/dice": loss_dice,
+                },
+                prog_bar=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        elif self.loss_name == "focal":
+            loss = self.focal_loss(logits, y)
+            self.log_dict(
+                {
+                    "train/loss": loss,
+                    "train/focal": loss,
+                },
+                prog_bar=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        else:
+            loss = self.tversky_loss(logits, y)
+            self.log_dict(
+                {
+                    "train/loss": loss,
+                    "train/tversky": loss,
+                },
+                prog_bar=True,
+                on_step=True,
+                on_epoch=True,
+            )
         return loss
 
     def validation_step(self, batch, batch_idx):

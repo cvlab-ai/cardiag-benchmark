@@ -7,20 +7,23 @@ from angio_3dmatch.train import train_with_clearml, trainer_args
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, default="unet", choices=["unet", "unetpp", "nnunet", "swin_unetr", "mednext"])
+    parser.add_argument("--model", type=str, default="unet", choices=["unet", "unetpp", "nnunet", "swin_unetr", "mednext", "deeplab"])
+    parser.add_argument("--loss", type=str, default="ce_dice", choices=["ce_dice", "focal", "tversky"])
     args, _ = parser.parse_known_args()
     return args
 
 
-selection = parse_args().model
+args = parse_args()
+selection = args.model
+loss = args.loss
 base_args = trainer_args()
 
-model = ClassicalSegmentationModule(architecture=selection)
+model = ClassicalSegmentationModule(architecture=selection, loss_name=loss)
 
 train_with_clearml(
-    f"semantic_segmentation",
+    f"semantic_segmentation ({selection}) ({loss})",
     model,
     ARCADEDataModule("data/arcade_challenge_datasets"),
     base_args,
-    tags=[selection],
+    tags=[selection, loss],
 )
