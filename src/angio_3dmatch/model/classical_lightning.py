@@ -38,18 +38,33 @@ class ClassicalSegmentationModule(pl.LightningModule):
         else:
             raise ValueError(f"Unsupported architecture: {architecture}")
 
-        if self.loss_name not in {"ce_dice", "focal", "tversky"}:
-            raise ValueError(f"Unsupported loss_name: {loss_name}. Use one of: ce_dice, focal, tversky")
+        self.supported_losses = {
+            "ce_dice",
+            "focal",
+            "focal_dice",
+            "tversky_a03_b07",
+            "tversky_a07_b03",
+            "ce_tversky_a03_b07",
+            "ce_tversky_a07_b03",
+        }
+        if self.loss_name not in self.supported_losses:
+            supported = ", ".join(sorted(self.supported_losses))
+            raise ValueError(f"Unsupported loss_name: {loss_name}. Use one of: {supported}")
 
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average="weighted", ignore_index=0)
-        self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average="macro", ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
         self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average="weighted", ignore_index=0)
-        self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average="macro", ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
-        self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
-        self.tversky_loss = TverskyLoss(softmax=True, batch=True, include_background=False)
+        self.focal_loss = FocalLoss(use_softmax=True)
+        self.tversky_losses = {
+            "tversky_a03_b07": TverskyLoss(softmax=True, batch=True, include_background=False, alpha=0.3, beta=0.7),
+            "tversky_a07_b03": TverskyLoss(softmax=True, batch=True, include_background=False, alpha=0.7, beta=0.3),
+        }
+        self.ce_tversky_losses = {
+            "ce_tversky_a03_b07": TverskyLoss(softmax=True, batch=True, include_background=False, alpha=0.3, beta=0.7),
+            "ce_tversky_a07_b03": TverskyLoss(softmax=True, batch=True, include_background=False, alpha=0.7, beta=0.3),
+        }
 
     def on_validation_epoch_start(self):
         self.val_worst_cases = []
@@ -84,12 +99,40 @@ class ClassicalSegmentationModule(pl.LightningModule):
                 on_step=True,
                 on_epoch=True,
             )
-        else:
-            loss = self.tversky_loss(logits, y)
+        elif self.loss_name == "focal_dice":
+            loss_focal = self.focal_loss(logits, y)
+            loss_dice = self.dice_loss(logits, y)
+            loss = loss_focal + loss_dice
+            self.log_dict(
+                {
+                    "train/loss": loss,
+                    "train/focal": loss_focal,
+                    "train/dice": loss_dice,
+                },
+                prog_bar=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        elif self.loss_name in self.tversky_losses:
+            loss = self.tversky_losses[self.loss_name](logits, y)
             self.log_dict(
                 {
                     "train/loss": loss,
                     "train/tversky": loss,
+                },
+                prog_bar=True,
+                on_step=True,
+                on_epoch=True,
+            )
+        else:
+            loss_ce = F.cross_entropy(logits, y_indices)
+            loss_tversky = self.ce_tversky_losses[self.loss_name](logits, y)
+            loss = loss_ce + loss_tversky
+            self.log_dict(
+                {
+                    "train/loss": loss,
+                    "train/ce": loss_ce,
+                    "train/tversky": loss_tversky,
                 },
                 prog_bar=True,
                 on_step=True,
@@ -106,28 +149,11 @@ class ClassicalSegmentationModule(pl.LightningModule):
         pred_indices = torch.argmax(preds, dim=1)
 
         self.val_f1.update(pred_indices, y_indices)
-        self.val_f1_macro.update(pred_indices, y_indices)
         self.val_f1_perclass.update(pred_indices, y_indices)
-
         self.log("val/f1", self.val_f1, on_epoch=True)
-        self.log("val/f1_macro", self.val_f1_macro, on_epoch=True)
 
         if batch_idx == 0:
             orig_img = batch.get("image", x)[:, 0:1]
-            per_class_scores = self.val_f1_perclass.compute()
-
-            for i, score in enumerate(per_class_scores):
-                if i == 0:
-                    continue
-                self.log(f"val/per_class_f1/cls_{i - 1}", score)
-            self.val_f1_perclass.reset()
-
-            for group_name, channels in ANATOMY_GROUPS.items():
-                valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
-                if valid_scores:
-                    group_f1 = torch.stack(valid_scores).mean()
-                    self.log(f"val/grouped_f1/{group_name}", group_f1)
-
             if self.current_epoch % 5 == 0 and x.size(0) >= 3:
                 def get_side(ix):
                     return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
@@ -166,6 +192,27 @@ class ClassicalSegmentationModule(pl.LightningModule):
         self.val_worst_cases.sort(key=lambda item: item[0])
         self.val_worst_cases = self.val_worst_cases[:3]
 
+    def on_validation_epoch_end(self):
+        per_class_scores = self.val_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("val/f1_fg_mean", valid_fg_scores.mean())
+
+        for i, score in enumerate(per_class_scores):
+            if i == 0:
+                continue
+            self.log(f"val/per_class_f1/cls_{i - 1}", score)
+
+        for group_name, channels in ANATOMY_GROUPS.items():
+            valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
+            if valid_scores:
+                group_f1 = torch.stack(valid_scores).mean()
+                self.log(f"val/grouped_f1/{group_name}", group_f1)
+
+        self.val_f1_perclass.reset()
+
     def test_step(self, batch, batch_idx):
         x, y = batch["conditioned_input"], batch["label"]
         y_indices = torch.argmax(y, dim=1)
@@ -175,14 +222,16 @@ class ClassicalSegmentationModule(pl.LightningModule):
         pred_indices = torch.argmax(preds, dim=1)
 
         self.test_f1.update(pred_indices, y_indices)
-        self.test_f1_macro.update(pred_indices, y_indices)
         self.test_f1_perclass.update(pred_indices, y_indices)
-
         self.log("test/f1", self.test_f1, on_epoch=True)
-        self.log("test/f1_macro", self.test_f1_macro, on_epoch=True)
 
     def on_test_epoch_end(self):
         per_class_scores = self.test_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("test/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
             if i == 0:
@@ -196,7 +245,6 @@ class ClassicalSegmentationModule(pl.LightningModule):
                 self.log(f"test/grouped_f1/{group_name}", group_f1)
 
         self.test_f1.reset()
-        self.test_f1_macro.reset()
         self.test_f1_perclass.reset()
 
     def _visualize_overlay(self, img, gt, pred, side, title_suffix=""):

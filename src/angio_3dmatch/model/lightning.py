@@ -210,10 +210,8 @@ class GeoCoroModule(pl.LightningModule):
         self.supcon_loss = losses.SupConLoss(temperature=0.1)
         self.adj_loss = SoftAdjacencyLoss(get_coronary_adjacency_matrix())
         self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
-        self.val_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
         self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
-        self.test_f1_macro = MulticlassF1Score(num_classes=self.num_classes, average='macro', ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
 
        
@@ -383,29 +381,14 @@ class GeoCoroModule(pl.LightningModule):
         pred_indices = torch.argmax(preds, dim=1)
         
         self.val_f1.update(pred_indices, y_indices)
-        self.val_f1_macro.update(pred_indices, y_indices)
         self.val_f1_perclass.update(pred_indices, y_indices)
+        self.log("val/f1", self.val_f1, on_epoch=True)
         
         val_dice = self.dice_loss(logits, y)
         
         self.log("val/dice", val_dice, on_epoch=True, prog_bar=True)
-        self.log("val/f1", self.val_f1, on_epoch=True)
-        self.log("val/f1_macro", self.val_f1_macro, on_epoch=True)
         if batch_idx == 0:
             orig_img = batch.get("image", x)[:, 0:1]
-            per_class_scores = self.val_f1_perclass.compute()
-            for i, score in enumerate(per_class_scores):
-                if i == 0: continue
-                self.log(f"val/per_class_f1/cls_{i-1}", score)
-            self.val_f1_perclass.reset()
-
-            for group_name, channels in ANATOMY_GROUPS.items():
-                valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
-                
-                if valid_scores:
-                    group_f1 = torch.stack(valid_scores).mean()
-                    self.log(f"val/grouped_f1/{group_name}", group_f1)
-
             if self.current_epoch % 5 == 0:
                 def get_side(ix):
                     return "left" if batch["side"][ix, 0, 0, 0] == 0 else "right"
@@ -442,6 +425,27 @@ class GeoCoroModule(pl.LightningModule):
         self.val_worst_cases.sort(key=lambda item: item[0])
         self.val_worst_cases = self.val_worst_cases[:3]
 
+    def on_validation_epoch_end(self):
+        per_class_scores = self.val_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("val/f1_fg_mean", valid_fg_scores.mean())
+
+        for i, score in enumerate(per_class_scores):
+            if i == 0:
+                continue
+            self.log(f"val/per_class_f1/cls_{i - 1}", score)
+
+        for group_name, channels in ANATOMY_GROUPS.items():
+            valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
+            if valid_scores:
+                group_f1 = torch.stack(valid_scores).mean()
+                self.log(f"val/grouped_f1/{group_name}", group_f1)
+
+        self.val_f1_perclass.reset()
+
     def test_step(self, batch, batch_idx):
         self.ema_generator.eval()
         x, y = self._prepare_input(batch)
@@ -455,17 +459,19 @@ class GeoCoroModule(pl.LightningModule):
         pred_indices = torch.argmax(preds, dim=1)
 
         self.test_f1.update(pred_indices, y_indices)
-        self.test_f1_macro.update(pred_indices, y_indices)
         self.test_f1_perclass.update(pred_indices, y_indices)
+        self.log("test/f1", self.test_f1, on_epoch=True)
 
         test_dice = self.dice_loss(logits, y)
 
         self.log("test/dice", test_dice, on_epoch=True, prog_bar=True)
-        self.log("test/f1", self.test_f1, on_epoch=True)
-        self.log("test/f1_macro", self.test_f1_macro, on_epoch=True)
-
     def on_test_epoch_end(self):
         per_class_scores = self.test_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("test/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
             if i == 0:
@@ -480,7 +486,6 @@ class GeoCoroModule(pl.LightningModule):
                 self.log(f"test/grouped_f1/{group_name}", group_f1)
 
         self.test_f1.reset()
-        self.test_f1_macro.reset()
         self.test_f1_perclass.reset()
 
 
