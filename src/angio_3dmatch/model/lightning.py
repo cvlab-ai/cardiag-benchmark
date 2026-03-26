@@ -17,33 +17,6 @@ from ..data.arcade import ANATOMY_GROUPS
 from dataclasses import dataclass
 from typing import Literal
 
-
-class UCNetDiscriminator(nn.Module):
-    def __init__(self, in_channels=24): 
-        super().__init__()
-        def block(in_c, out_c, stride=2, use_spectral=True):
-            conv = nn.Conv2d(in_c, out_c, 4, stride=stride, padding=1, bias=False)
-            if use_spectral:
-                conv = spectral_norm(conv)
-            
-            return nn.Sequential(
-                conv,
-                nn.InstanceNorm2d(out_c),
-                nn.LeakyReLU(0.2, inplace=True)
-            )
-
-        self.model = nn.Sequential(
-            block(in_channels, 64),
-            block(64, 128),
-            block(128, 256),
-            block(256, 512, stride=1),
-            spectral_norm(nn.Conv2d(512, 1, 4, padding=1))
-        )
-
-    def forward(self, x, labels):
-        return self.model(torch.cat([x, labels], dim=1))
-
-
 class BalancedGroupSoftmaxLoss(nn.Module):
     def __init__(self, group_splits, bg_weight=0.01, ignore_index=-100):
         super().__init__()
@@ -119,46 +92,12 @@ class SoftAdjacencyLoss(nn.Module):
         return (loss / (b * h * w)) * 10.0
 
 
-class MultiMarginProxyAnchor(nn.Module):
-    def __init__(self, num_classes, embedding_size, margin=1.0, alpha=32):
-        super().__init__()
-        # Standard proxies
-        self.proxies = nn.Parameter(torch.randn(num_classes, embedding_size))
-        nn.init.kaiming_normal_(self.proxies, mode='fan_out')
-        
-        self.num_classes = num_classes
-        self.alpha = alpha # Controls the 'sharpness' of the push
-        
-        self.register_buffer("margins", torch.full((num_classes,), margin))
-        
-        self.margins[11] = 3 * margin # Was 10
-        self.margins[12] = 3 * margin # Was 11
-        self.margins[10] = 2 * margin # Was 9
-        self.margins[18] = 2 * margin # Was 17
-
-    def forward(self, features, labels):
-        features = nn.functional.normalize(features, p=2, dim=1)
-        proxies = nn.functional.normalize(self.proxies, p=2, dim=1)
-        
-        cos = torch.matmul(features, proxies.t()) # [Batch, NumClasses]
-        pos_mask = torch.zeros_like(cos)
-        pos_mask.scatter_(1, labels.unsqueeze(1), 1)
-        neg_mask = 1 - pos_mask
-        pos_exp = torch.exp(-self.alpha * (cos - self.margins.unsqueeze(0)))
-        pos_loss = torch.sum(pos_mask * pos_exp) / (torch.sum(pos_mask) + 1e-6)
-        neg_exp = torch.exp(self.alpha * (cos + self.margins.unsqueeze(0)))
-        neg_loss = torch.sum(neg_mask * neg_exp) / (torch.sum(neg_mask) + 1e-6)
-        
-        return torch.log(1 + pos_loss) + torch.log(1 + neg_loss)
-
-
 @dataclass
 class GeoCoroConfig:
     use_ctrs_loss: bool = True
     use_bgs: bool = True
     use_vesselness: bool = True
     use_cldice: bool = True
-    use_adv: bool = True
     use_side: bool = True
     model: Literal["deeplab", "unet"] = "deeplab"
 
@@ -196,7 +135,6 @@ class GeoCoroModule(pl.LightningModule):
         else:
             raise ValueError(f"Unsupported model architecture: {self.cfg.model}")
 
-        self.discriminator = UCNetDiscriminator(in_channels=self.num_classes + 3)
         self.groups = [
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],
             [0, 10, 13, 14],
@@ -244,8 +182,16 @@ class GeoCoroModule(pl.LightningModule):
                 nn.Conv2d(128, self.embedding_dim, 1)
             )
         })
-
-
+    def forward_nonema(self, x):
+        if self.cfg.model == "deeplab":
+            return self.generator(x)
+        else:
+            return self.generator(x), {}
+    def forward_ema(self, x):
+        if self.cfg.model == "deeplab":
+            return self.ema_generator(x)
+        else:
+            return self.ema_generator(x), {}
     def _append_coords(self, x):
             B, C, H, W = x.shape
             y_coords = torch.linspace(-1, 1, steps=H, device=x.device, dtype=x.dtype)
@@ -298,57 +244,30 @@ class GeoCoroModule(pl.LightningModule):
     def training_step(self, batch, batch_idx):
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
-        
-        opt_g, opt_d = self.optimizers()
-
-        if batch_idx % 4 == 0 and self.cfg.use_adv:
-            self.toggle_optimizer(opt_d)
-            with torch.no_grad():
-                if self.cfg.model == "deeplab":
-                    fake_y = F.softmax(self.generator(x)[0], dim=1)
-                else:
-                    fake_y = F.softmax(self.generator(x), dim=1)
-            pred_real = self.discriminator(x, y)
-            pred_fake = self.discriminator(x, fake_y)
-            loss_d_real = F.binary_cross_entropy_with_logits(pred_real, torch.full_like(pred_real, 0.9))
-            loss_d_fake = F.binary_cross_entropy_with_logits(pred_fake, torch.zeros_like(pred_fake))
-            loss_d = (loss_d_real + loss_d_fake) / 2
-            
-            opt_d.zero_grad()
-            self.manual_backward(loss_d)
-            self.configure_gradient_clipping(opt_d, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
-            opt_d.step()
-            self.untoggle_optimizer(opt_d)
-            self.log_dict({"train/loss_d": loss_d})
+        opt_g = self.optimizers()
 
         self.toggle_optimizer(opt_g)
-        
-        if self.cfg.model == "deeplab":
-            logits, features = self.generator(x)
-        else:
-            logits = self.generator(x)
-        probs = F.softmax(logits, dim=1) 
-        l_dice = 3 * torch.log(torch.cosh(self.dice_loss(logits, y)))
-        loss_g = l_dice
-        log_metrics = {"train/dice": l_dice}
+        logits, features = self.forward_nonema(x)
 
-        if self.cfg.use_adv:
-            pred_fake_g = self.discriminator(x, probs)
-            loss_g_adv = F.binary_cross_entropy_with_logits(pred_fake_g, torch.ones_like(pred_fake_g))
-            loss_g += loss_g_adv * 0.05
-            log_metrics["train/adv"] = loss_g_adv
+        probs = F.softmax(logits, dim=1) 
+        loss_ce = F.cross_entropy(logits, y_indices)
+        loss_dice = self.dice_loss(logits, y)
+        log_metrics = {"train/ce": loss_ce, "train/dice": loss_dice}
+
+        loss_g = loss_dice + loss_ce
+
         if self.cfg.use_bgs:
-            l_bgs = self.bgs_loss(logits, y_indices)
-            loss_g += l_bgs
-            log_metrics["train/bgs"] = l_bgs
+            loss_bgs = self.bgs_loss(logits, y_indices)
+            loss_g += loss_bgs
+            log_metrics["train/bgs"] = loss_bgs
         if self.cfg.use_cldice:
-            l_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
-            loss_g += l_cldice * 0.1
-            log_metrics["train/cldice"] = l_cldice
+            loss_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
+            loss_g += 0.1 * loss_cldice
+            log_metrics["train/cldice"] = loss_cldice
         if self.cfg.use_ctrs_loss:
-            l_contrastive= self.contrastive_loss(features, y)
-            loss_g += 0.5 * l_contrastive
-            log_metrics["train/contrastive"] = l_contrastive
+            loss_contrastive = self.contrastive_loss(features, y)
+            loss_g += 0.5 * loss_contrastive
+            log_metrics["train/contrastive"] = loss_contrastive
 
         opt_g.zero_grad()
         self.manual_backward(loss_g)
@@ -356,14 +275,6 @@ class GeoCoroModule(pl.LightningModule):
         opt_g.step()
         self._update_ema()
         self.untoggle_optimizer(opt_g)
-        self.log_dict(log_metrics, prog_bar=True)
-
-    def on_train_epoch_start(self):
-        if self.current_epoch < self.warmup_epochs:
-            self.cldice_weight = (self.current_epoch / self.warmup_epochs) * self.max_cldice_weight + 0.1
-        else:
-            self.cldice_weight = self.max_cldice_weight + 0.1
-
 
     def on_validation_epoch_start(self):
         self.val_worst_cases = []
@@ -373,10 +284,7 @@ class GeoCoroModule(pl.LightningModule):
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
         
-        if self.cfg.model == "deeplab":
-            logits = self.ema_generator(x)[0]
-        else:
-            logits = self.ema_generator(x)
+        logits, _ = self.forward_ema(x)
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
         
@@ -434,9 +342,7 @@ class GeoCoroModule(pl.LightningModule):
             self.log("val/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
-            if i == 0:
-                continue
-            self.log(f"val/per_class_f1/cls_{i - 1}", score)
+            self.log(f"val/per_class_f1/cls_{i}", score)
 
         for group_name, channels in ANATOMY_GROUPS.items():
             valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
@@ -450,11 +356,7 @@ class GeoCoroModule(pl.LightningModule):
         self.ema_generator.eval()
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
-
-        if self.cfg.model == "deeplab":
-            logits = self.ema_generator(x)[0]
-        else:
-            logits = self.ema_generator(x)
+        logits, _ = self.forward_ema(x)
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
 
@@ -474,9 +376,7 @@ class GeoCoroModule(pl.LightningModule):
             self.log("test/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
-            if i == 0:
-                continue
-            self.log(f"test/per_class_f1/cls_{i - 1}", score)
+            self.log(f"test/per_class_f1/cls_{i}", score)
 
         for group_name, channels in ANATOMY_GROUPS.items():
             valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
@@ -487,10 +387,6 @@ class GeoCoroModule(pl.LightningModule):
 
         self.test_f1.reset()
         self.test_f1_perclass.reset()
-
-
-
-       
 
     def _visualize_overlay(self, img, gt, pred, side):
         img_np = img[0].cpu().numpy()
@@ -525,10 +421,5 @@ class GeoCoroModule(pl.LightningModule):
 
     def configure_optimizers(self):
         opt_g = torch.optim.AdamW(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
-        opt_d = torch.optim.AdamW(self.discriminator.parameters(), lr=self.hparams.lr_d, betas=(0.5, 0.999))
-        
         sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(opt_g, T_0=20, T_mult=1, eta_min=1e-6)
-        # sch_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=50, eta_min=1e-6)
-        sch_d = torch.optim.lr_scheduler.CosineAnnealingLR(opt_d, T_max=50, eta_min=1e-7)
-
-        return [opt_g, opt_d], [sch_g, sch_d]
+        return [opt_g], [sch_g]
