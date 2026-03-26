@@ -201,9 +201,7 @@ class ClassicalSegmentationModule(pl.LightningModule):
             self.log("val/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
-            if i == 0:
-                continue
-            self.log(f"val/per_class_f1/cls_{i - 1}", score)
+            self.log(f"val/per_class_f1/cls_{i}", score)
 
         for group_name, channels in ANATOMY_GROUPS.items():
             valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
@@ -234,9 +232,7 @@ class ClassicalSegmentationModule(pl.LightningModule):
             self.log("test/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
-            if i == 0:
-                continue
-            self.log(f"test/per_class_f1/cls_{i - 1}", score)
+            self.log(f"test/per_class_f1/cls_{i}", score)
 
         for group_name, channels in ANATOMY_GROUPS.items():
             valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
