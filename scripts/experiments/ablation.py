@@ -7,43 +7,47 @@ from angio_3dmatch.test import test
 VARIANTS = {
     "dl_baseline": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=False, use_vesselness=False, 
-        use_cldice=False, use_adv=False, use_side=False, model="deeplab"
+        use_cldice=False, use_side=False, model="deeplab"
     ),
-    "dl_naive_gan": GeoCoroConfig(
+    "dl_vesselness": GeoCoroConfig(
+        use_ctrs_loss=False, use_bgs=False, use_vesselness=True, 
+        use_cldice=False, model="deeplab"
+    ),
+    "dl_side": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=False, use_vesselness=False, 
-        use_cldice=False, use_adv=True, use_side=False, model="deeplab"
+        use_cldice=False, use_side=True, model="deeplab"
     ),
-    "dl_cond_gan": GeoCoroConfig(
+    "dl_cond": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=False, use_vesselness=True, 
-        use_cldice=False, use_adv=True, use_side=True, model="deeplab"
+        use_cldice=False, use_side=True, model="deeplab"
     ),
-    "dl_cond_gan_cldice": GeoCoroConfig(
-        use_ctrs_loss=False, use_bgs=False, use_vesselness=True, 
-        use_cldice=True, use_adv=True, use_side=True, model="deeplab"
+    "dl_cldice": GeoCoroConfig(
+        use_ctrs_loss=False, use_bgs=False, use_vesselness=False, 
+        use_cldice=True, use_side=False, model="deeplab"
     ),
-    "dl_cond_gan_cldice_bgs": GeoCoroConfig(
+    "dl_bgs": GeoCoroConfig(
+        use_ctrs_loss=False, use_bgs=True, use_vesselness=False, 
+        use_cldice=False, use_side=False, model="deeplab"
+    ),
+    "dl_ctrs": GeoCoroConfig(
+        use_ctrs_loss=True, use_bgs=False, use_vesselness=False, 
+        use_cldice=False, use_side=False, model="deeplab"
+    ),
+    "dl_cond_cldice_bgs": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=True, use_vesselness=True, 
-        use_cldice=True, use_adv=True, use_side=True, model="deeplab"
+        use_cldice=True, use_side=True, model="deeplab"
     ),
-    "dl_full_proposed": GeoCoroConfig(
+    "dl_full": GeoCoroConfig(
         use_ctrs_loss=True, use_bgs=True, use_vesselness=True, 
-        use_cldice=True, use_adv=True, use_side=True, model="deeplab"
+        use_cldice=True, use_side=True, model="deeplab"
     ),
-    "unet_baseline": GeoCoroConfig(
-        use_ctrs_loss=False, use_bgs=False, use_vesselness=False, 
-        use_cldice=False, use_adv=False, use_side=False, model="unet"
-    ),
-    "unet_naive_gan": GeoCoroConfig(
-        use_ctrs_loss=False, use_bgs=False, use_vesselness=False, 
-        use_cldice=False, use_adv=True, use_side=False, model="unet"
-    ),
-    "unet_cond_gan": GeoCoroConfig(
+    "unet_cond": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=False, use_vesselness=True, 
-        use_cldice=False, use_adv=True, use_side=True, model="unet"
+        use_cldice=False, use_side=True, model="unet"
     ),
-    "unet_full_proposed": GeoCoroConfig(
+    "unet_cond_cldice_bgs": GeoCoroConfig(
         use_ctrs_loss=False, use_bgs=True, use_vesselness=True, 
-        use_cldice=True, use_adv=True, use_side=True, model="unet"
+        use_cldice=True, use_side=True, model="unet"
     )
 }
 
