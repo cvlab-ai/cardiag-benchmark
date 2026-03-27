@@ -99,14 +99,19 @@ class GeoCoroConfig:
     use_vesselness: bool = True
     use_cldice: bool = True
     use_side: bool = True
+    use_ema: bool = True
+    use_ema_supervision: bool = True
+    use_small_loss_trick: bool = True
+    use_boundary_masking: bool = True
+    use_mixup: bool = True
+    use_binary_prior: bool = True
     model: Literal["deeplab", "unet"] = "deeplab"
 
 
 class GeoCoroModule(pl.LightningModule):
-    def __init__(self, lam=1.0, lr_g=1e-3, lr_d=1e-5, cfg=GeoCoroConfig()):
+    def __init__(self, lam=1.0, lr_g=1e-4, lr_d=1e-5, cfg=GeoCoroConfig()):
         super().__init__()
         self.save_hyperparameters()
-        self.automatic_optimization = False
         self.embedding_dim=64
         self.num_classes = 15 + 1 # fg + bg
         self.cfg = cfg
@@ -138,7 +143,7 @@ class GeoCoroModule(pl.LightningModule):
         self.groups = [
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],
             [0, 10, 13, 14],
-            [0, 12, 15],
+            [0, 10, 12, 15],
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
@@ -188,6 +193,7 @@ class GeoCoroModule(pl.LightningModule):
         else:
             return self.generator(x), {}
     def forward_ema(self, x):
+        if not self.cfg.use_ema: return self.forward_nonema(x)
         if self.cfg.model == "deeplab":
             return self.ema_generator(x)
         else:
@@ -243,38 +249,78 @@ class GeoCoroModule(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         x, y = self._prepare_input(batch)
+
+        use_cutmix_now = torch.rand(1).item() > 0.5 and self.cfg.use_mixup
+        if use_cutmix_now:
+            lam = np.random.beta(0.5, 0.5)
+            B, C, H, W = x.shape
+            cut_rat = np.sqrt(1. - lam)
+            cut_w = int(W * cut_rat)
+            cut_h = int(H * cut_rat)
+            cx = np.random.randint(W)
+            cy = np.random.randint(H)
+            bbx1 = np.clip(cx - cut_w // 2, 0, W)
+            bby1 = np.clip(cy - cut_h // 2, 0, H)
+            bbx2 = np.clip(cx + cut_w // 2, 0, W)
+            bby2 = np.clip(cy + cut_h // 2, 0, H)
+            rand_index = torch.randperm(B).to(x.device)
+            x[:, :, bby1:bby2, bbx1:bbx2] = x[rand_index, :, bby1:bby2, bbx1:bbx2]
+            y[:, :, bby1:bby2, bbx1:bbx2] = y[rand_index, :, bby1:bby2, bbx1:bbx2]
         y_indices = torch.argmax(y, dim=1)
-        opt_g = self.optimizers()
-
-        self.toggle_optimizer(opt_g)
         logits, features = self.forward_nonema(x)
-
         probs = F.softmax(logits, dim=1) 
         loss_ce = F.cross_entropy(logits, y_indices)
         loss_dice = self.dice_loss(logits, y)
         log_metrics = {"train/ce": loss_ce, "train/dice": loss_dice}
 
+        if self.cfg.use_small_loss_trick and self.current_epoch < 20:
+            loss_ce_flat = loss_ce.view(-1)
+            keep_ratio = 0.7 
+            num_keep = int(keep_ratio * loss_ce_flat.shape[0])
+            small_losses, _ = torch.topk(loss_ce_flat, num_keep, largest=False)
+            loss_ce = small_losses.mean()
+
         loss_g = loss_dice + loss_ce
 
+        # TODO: boundary masking
+        # TODO: binary mask loss
+
+        if self.cfg.use_ema_supervision: 
+            with torch.no_grad():
+                self.ema_generator.eval() 
+                ema_logits, _ = self.forward_ema(x)
+                ema_probs = F.softmax(ema_logits, dim=1)
+            loss_consistency = F.mse_loss(probs, ema_probs)
+            max_consistency_weight = 10.0 
+            rampup_length = 20 
+            
+            rampup_factor = min(self.current_epoch / rampup_length, 1.0)
+            consistency_weight = max_consistency_weight * rampup_factor
+            loss_g += (consistency_weight * loss_consistency)
+            log_metrics["train/consistency"] = loss_consistency
+            log_metrics["train/consist_weight"] = torch.tensor(consistency_weight)
         if self.cfg.use_bgs:
             loss_bgs = self.bgs_loss(logits, y_indices)
             loss_g += loss_bgs
             log_metrics["train/bgs"] = loss_bgs
-        if self.cfg.use_cldice:
-            loss_cldice = self.cldice_loss(probs[:, 1:], y[:, 1:])
+        if self.cfg.use_cldice and not use_cutmix_now:
+            max_probs, _ = torch.max(probs, dim=1, keepdim=True)
+            conf_mask = (max_probs > 0.8).float()
+            masked_probs = probs[:, 1:] * conf_mask
+            masked_y = y[:, 1:] * conf_mask
+            
+            loss_cldice = self.cldice_loss(masked_probs, masked_y)
             loss_g += 0.1 * loss_cldice
             log_metrics["train/cldice"] = loss_cldice
         if self.cfg.use_ctrs_loss:
             loss_contrastive = self.contrastive_loss(features, y)
             loss_g += 0.5 * loss_contrastive
             log_metrics["train/contrastive"] = loss_contrastive
+        return loss_g
 
-        opt_g.zero_grad()
-        self.manual_backward(loss_g)
-        self.configure_gradient_clipping(opt_g, gradient_clip_val=0.5, gradient_clip_algorithm="norm")
-        opt_g.step()
-        self._update_ema()
-        self.untoggle_optimizer(opt_g)
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        if self.cfg.use_ema:
+            self._update_ema()
 
     def on_validation_epoch_start(self):
         self.val_worst_cases = []
@@ -342,7 +388,8 @@ class GeoCoroModule(pl.LightningModule):
             self.log("val/f1_fg_mean", valid_fg_scores.mean())
 
         for i, score in enumerate(per_class_scores):
-            self.log(f"val/per_class_f1/cls_{i}", score)
+            if i == 0: continue
+            self.log(f"val/per_class_f1/cls_{i-1}", score)
 
         for group_name, channels in ANATOMY_GROUPS.items():
             valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]

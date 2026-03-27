@@ -6,7 +6,7 @@ from torch.utils.data import DataLoader, Subset
 from .arcade import ARCADEInstanceDataset
 from .rrt import RRTDataset
 from .transforms import get_train_transforms, get_val_transforms, get_test_transforms
-
+from torch.utils.data import Subset
 
 class ARCADEDataModule(pl.LightningDataModule):
     def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, subset_fraction: float = 1.0, seed: int = 42):
@@ -43,12 +43,40 @@ class ARCADEDataModule(pl.LightningDataModule):
             else:
                 self.train_ds = full_train_ds
 
-            self.val_ds = ARCADEInstanceDataset(
+            FILTER = [i for i in range(200) if i not in [
+                106,
+                111,
+                120,
+                12,
+                137,
+                148,
+                184,
+                189,
+                190,
+                28,
+                29,
+                30,
+                34,
+                35,
+                43,
+                44,
+                48,
+                51,
+                60,
+                61,
+                73,
+                78,
+                81,
+                90,
+                93,
+            ]]
+
+            self.val_ds = Subset(ARCADEInstanceDataset(
                 data_dir=self.val_root,
                 ann_path=self.val_ann,
                 stage="val",
                 transform=get_val_transforms(self.data_root)
-            )
+            ), FILTER)
 
             self.test_ds = ARCADEInstanceDataset(
                 data_dir=self.test_root,

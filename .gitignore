@@ -10,3 +10,5 @@ wheels/
 .venv
 data/*
 logs
+0cleanup_val
+bad_labels
