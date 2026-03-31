@@ -1,7 +1,7 @@
 import numpy as np
 import cv2
 from pathlib import Path
-from monai.transforms import MapTransform, Compose, ScaleIntensityd, ConcatItemsd, RandRotated, ToTensord, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
+from monai.transforms import MapTransform, Compose, ScaleIntensityd, ConcatItemsd, RandRotated, Rotate90d, Flipd, ToTensord, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
 from ..arcade import ArterySideIndicatord
 from ..vesselness import VesselnessFilterd
 from .cardiag import LoadCARDIAGd
@@ -10,6 +10,8 @@ from .cardiag import LoadCARDIAGd
 def get_transforms(stage: str = "train"):
     nodes = [
         LoadCARDIAGd(keys=["image", "label", "binary_mask"]),
+        # Rotate90d(keys=["label", "binary_mask"], k=3, spatial_axes=(0, 1)),
+        # Flipd(keys=["label", "binary_mask"], spatial_axis=1), 
     ]
 
     if stage == "train":

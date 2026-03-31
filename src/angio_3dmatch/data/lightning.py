@@ -43,40 +43,40 @@ class ARCADEDataModule(pl.LightningDataModule):
             else:
                 self.train_ds = full_train_ds
 
-            FILTER = [i for i in range(200) if i not in [
-                106,
-                111,
-                120,
-                12,
-                137,
-                148,
-                184,
-                189,
-                190,
-                28,
-                29,
-                30,
-                34,
-                35,
-                43,
-                44,
-                48,
-                51,
-                60,
-                61,
-                73,
-                78,
-                81,
-                90,
-                93,
-            ]]
+            # FILTER = [i for i in range(200) if i not in [
+            #     106,
+            #     111,
+            #     120,
+            #     12,
+            #     137,
+            #     148,
+            #     184,
+            #     189,
+            #     190,
+            #     28,
+            #     29,
+            #     30,
+            #     34,
+            #     35,
+            #     43,
+            #     44,
+            #     48,
+            #     51,
+            #     60,
+            #     61,
+            #     73,
+            #     78,
+            #     81,
+            #     90,
+            #     93,
+            # ]]
 
-            self.val_ds = Subset(ARCADEInstanceDataset(
+            self.val_ds = ARCADEInstanceDataset(
                 data_dir=self.val_root,
                 ann_path=self.val_ann,
                 stage="val",
                 transform=get_val_transforms(self.data_root)
-            ), FILTER)
+            )
 
             self.test_ds = ARCADEInstanceDataset(
                 data_dir=self.test_root,
@@ -88,7 +88,7 @@ class ARCADEDataModule(pl.LightningDataModule):
     def train_dataloader(self):
         return DataLoader(
             self.train_ds, batch_size=self.batch_size, 
-            shuffle=True, num_workers=self.num_workers, pin_memory=True
+            shuffle=True, num_workers=self.num_workers, pin_memory=True, drop_last=True
         )
 
     def val_dataloader(self):

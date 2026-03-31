@@ -57,9 +57,8 @@ class LoadCARDIAGd(MapTransform):
                 current_channel = label[idx] > 0
                 new_mask = mask > 0
                 label[idx] = np.logical_or(current_channel, new_mask).astype(np.float32)
-                
         fg_mask = np.sum(label[1:], axis=0)
         label[0] = (fg_mask == 0).astype(np.float32)
-        
-        d["label"] = label
+        import torch
+        d["label"] = torch.from_numpy(label)
         return d

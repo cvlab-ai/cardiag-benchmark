@@ -8,6 +8,7 @@ import copy
 import torch.nn.utils.spectral_norm as spectral_norm
 
 from monai.networks.nets import UNet
+from monai.metrics import DiceMetric, HausdorffDistanceMetric
 from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss, TverskyLoss
 from torchmetrics.classification import MulticlassF1Score 
 from .deeplab import DeepLabGenerator
@@ -141,9 +142,8 @@ class GeoCoroModule(pl.LightningModule):
             raise ValueError(f"Unsupported model architecture: {self.cfg.model}")
 
         self.groups = [
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],
-            [0, 10, 13, 14],
-            [0, 10, 12, 15],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14],
+            [0, 10, 12, 13, 15],
         ]
         self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
         
@@ -280,8 +280,14 @@ class GeoCoroModule(pl.LightningModule):
             small_losses, _ = torch.topk(loss_ce_flat, num_keep, largest=False)
             loss_ce = small_losses.mean()
 
-        loss_g = loss_dice + loss_ce
+        loss_g = loss_dice
 
+        if self.cfg.use_bgs:
+            loss_bgs = self.bgs_loss(logits, y_indices)
+            loss_g += loss_bgs
+            log_metrics["train/bgs"] = loss_bgs
+        else:
+            loss_g += loss_ce
         # TODO: boundary masking
         # TODO: binary mask loss
 
@@ -299,10 +305,7 @@ class GeoCoroModule(pl.LightningModule):
             loss_g += (consistency_weight * loss_consistency)
             log_metrics["train/consistency"] = loss_consistency
             log_metrics["train/consist_weight"] = torch.tensor(consistency_weight)
-        if self.cfg.use_bgs:
-            loss_bgs = self.bgs_loss(logits, y_indices)
-            loss_g += loss_bgs
-            log_metrics["train/bgs"] = loss_bgs
+      
         if self.cfg.use_cldice and not use_cutmix_now:
             max_probs, _ = torch.max(probs, dim=1, keepdim=True)
             conf_mask = (max_probs > 0.8).float()
@@ -403,6 +406,7 @@ class GeoCoroModule(pl.LightningModule):
         self.ema_generator.eval()
         x, y = self._prepare_input(batch)
         y_indices = torch.argmax(y, dim=1)
+
         logits, _ = self.forward_ema(x)
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
@@ -411,9 +415,23 @@ class GeoCoroModule(pl.LightningModule):
         self.test_f1_perclass.update(pred_indices, y_indices)
         self.log("test/f1", self.test_f1, on_epoch=True)
 
-        test_dice = self.dice_loss(logits, y)
+        test_dice_loss = self.dice_loss(logits, y)
+        self.log("test/dice_loss", test_dice_loss, on_epoch=True)
 
-        self.log("test/dice", test_dice, on_epoch=True, prog_bar=True)
+        preds_onehot = F.one_hot(pred_indices, num_classes=self.num_classes).permute(0, 3, 1, 2).float()
+
+        test_cldice_loss = self.cldice_loss(preds_onehot[:, 1:], y[:, 1:])
+        test_cldice_score = 1.0 - test_cldice_loss
+        self.log("test/cldice_score", test_cldice_score, on_epoch=True)
+
+        dice_metric = DiceMetric(include_background=False, reduction="mean")
+        dice_score = dice_metric(y_pred=preds_onehot, y=y)
+        self.log("test/dice_score", torch.nanmean(dice_score), on_epoch=True)
+
+        hd95_metric = HausdorffDistanceMetric(include_background=False, percentile=95, reduction="mean")
+        hd95_score = hd95_metric(y_pred=preds_onehot, y=y)
+        self.log("test/hd95", torch.nanmean(hd95_score), on_epoch=True)
+
     def on_test_epoch_end(self):
         per_class_scores = self.test_f1_perclass.compute()
         fg_scores = per_class_scores[1:]
