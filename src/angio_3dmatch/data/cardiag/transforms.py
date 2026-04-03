@@ -30,8 +30,6 @@ def get_transforms(stage: str = "train"):
         ScaleIntensityd(keys=["image", "binary_mask"]),
         VesselnessFilterd(keys=["image"], filter_type="sato", sigmas=(1, 3), black_ridges=True),
         ArterySideIndicatord(keys=["side"], label_key="label", right_artery_ids=[1, 2, 3, 4, 5]),
-        ToTensord(keys=["image", "image_vesselness", "side"]),
-        ConcatItemsd(keys=["image", "image_vesselness", "side"], name="conditioned_input"),
-        ToTensord(keys=["conditioned_input", "label", "image", "side", "binary_mask", "image_vesselness"])
+        ToTensord(keys=["image", "image_vesselness", "side", "bg"]),
     ])
     return Compose(nodes)

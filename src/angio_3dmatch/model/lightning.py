@@ -114,7 +114,7 @@ class GeoCoroModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         self.embedding_dim=64
-        self.num_classes = 15 + 1 # fg + bg
+        self.num_classes = 25 + 1 # fg + bg
         self.cfg = cfg
         
         if self.cfg.model == "deeplab":

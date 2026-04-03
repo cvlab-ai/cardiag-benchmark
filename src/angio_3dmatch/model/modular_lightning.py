@@ -1,0 +1,511 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import pytorch_lightning as pl
+import matplotlib.pyplot as plt
+import numpy as np
+
+# --- Importy architektur ---
+from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt
+from monai.metrics import DiceMetric, HausdorffDistanceMetric
+from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss
+from torchmetrics.classification import MulticlassF1Score 
+from dataclasses import dataclass
+from typing import Literal
+
+from torchvision.models.segmentation import deeplabv3_resnet50, DeepLabV3_ResNet50_Weights
+from torchvision.models.segmentation.deeplabv3 import DeepLabHead
+from torchvision.models.segmentation.fcn import FCNHead
+from transformers import SegformerForSemanticSegmentation, SegformerConfig
+
+ANATOMY_GROUPS = {
+    "RCA": [1, 2, 3, 4, 5, 6, 7, 8],
+    "Left_Main": [9],
+    "LAD": [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    "LCX": [21, 22, 23, 24, 25],
+    "Left_Distals": [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+}
+
+
+@dataclass
+class GeoCoroConfig:
+    # --- Backbone ---
+    model_name: Literal[
+        "unet", 
+        "attention_unet", 
+        "segresnet", 
+        "swinunetr", 
+        "deeplab", 
+        "segformer", 
+        "mednext"
+    ] = "unet"
+    
+    # --- Input Priors ---
+    in_use_dsa: bool = False
+    in_use_bg: bool = False
+    in_use_vesselness: bool = False      
+    in_use_side: bool = False            
+    in_use_coords: bool = False          
+
+    # --- Architectural / Hierarchical Priors ---
+    prior_hierarchical_bgs: bool = True  
+    
+    # --- Shape & Topology Priors ---
+    prior_topo_cldice: bool = True       
+    prior_shape_boundary: bool = True    
+    
+    # --- Spatial / Graph Priors ---
+    prior_spatial_adj: bool = True       
+
+    # --- Regularization ---
+    use_ema: bool = True
+    use_mixup: bool = False
+    use_small_loss_trick: bool = False
+
+
+class BalancedGroupSoftmaxLoss(nn.Module):
+    def __init__(self, group_splits, bg_weight=0.01, ignore_index=-100):
+        super().__init__()
+        self.group_splits = group_splits
+        self.bg_weight = bg_weight 
+        self.ignore_index = ignore_index
+
+    def forward(self, logits, targets):
+        loss = 0.0
+        valid_groups = 0
+
+        for group in self.group_splits:
+            group_tensor = torch.tensor(group, device=logits.device)
+            mask = torch.isin(targets, group_tensor)
+            
+            if not mask.any():
+                continue
+                
+            group_logits = logits[:, group, :, :]
+            group_targets = torch.full_like(targets, self.ignore_index)
+            
+            weights = torch.ones(len(group), device=logits.device)
+            weights[0] = self.bg_weight 
+            
+            for new_idx, orig_idx in enumerate(group):
+                group_targets[targets == orig_idx] = new_idx
+            
+            group_loss = F.cross_entropy(group_logits, group_targets, weight=weights, ignore_index=self.ignore_index)
+            loss += group_loss
+            valid_groups += 1
+
+        return loss / max(valid_groups, 1)
+
+
+def get_coronary_adjacency_matrix(num_classes=26):
+    adj = torch.ones((num_classes, num_classes))
+    
+    def allow_neighbors(i, j):
+        adj[i, j] = 0.0
+        adj[j, i] = 0.0
+
+    adj.fill_diagonal_(0.0) 
+    
+    for i in range(num_classes):
+        adj[i, 0] = 0.0
+        adj[0, i] = 0.0
+
+    allow_neighbors(1, 2); allow_neighbors(2, 3); allow_neighbors(3, 4); allow_neighbors(4, 5)
+    allow_neighbors(5, 6); allow_neighbors(6, 7); allow_neighbors(7, 8)
+    allow_neighbors(9, 10) 
+    allow_neighbors(9, 21) 
+    allow_neighbors(10, 11); allow_neighbors(11, 12); allow_neighbors(12, 13); allow_neighbors(13, 14)
+    allow_neighbors(14, 15); allow_neighbors(10, 16); allow_neighbors(11, 17) 
+    allow_neighbors(21, 22); allow_neighbors(22, 23); allow_neighbors(23, 24); allow_neighbors(24, 25)
+    return adj
+
+
+class SoftAdjacencyLoss(nn.Module):
+    def __init__(self, adj_matrix):
+        super().__init__()
+        self.register_buffer("adj", adj_matrix)
+
+    def forward(self, probs):
+        neighbors = F.max_pool2d(probs, kernel_size=3, stride=1, padding=1)
+        b, c, h, w = probs.shape
+        p = probs.view(b, c, -1)
+        n = neighbors.view(b, c, -1)
+        co_occurrence = torch.bmm(p, n.transpose(1, 2))
+        loss = (co_occurrence * self.adj.unsqueeze(0)).sum() 
+        return (loss / (b * h * w)) * 10.0
+
+
+class BoundaryLoss(nn.Module):
+    def forward(self, probs, targets):
+        pred_boundary = F.max_pool2d(probs, 3, stride=1, padding=1) - -F.max_pool2d(-probs, 3, stride=1, padding=1)
+        target_boundary = F.max_pool2d(targets, 3, stride=1, padding=1) - -F.max_pool2d(-targets, 3, stride=1, padding=1)
+        return F.mse_loss(pred_boundary, target_boundary)
+
+
+class GeoCoroModule(pl.LightningModule):
+    def __init__(self, lr_g=1e-4, cfg=GeoCoroConfig()):
+        super().__init__()
+        self.save_hyperparameters()
+        self.num_classes = 26 
+        self.cfg = cfg
+        
+        self.in_channels = self._calculate_in_channels()
+        
+        self.generator = self._build_model()
+        self.ema_generator = self._build_model()
+        self.ema_generator.load_state_dict(self.generator.state_dict())
+        for param in self.ema_generator.parameters():
+            param.requires_grad = False
+            
+        self.register_buffer("ema_step", torch.tensor(0, dtype=torch.long))
+        self.ema_decay = 0.999
+
+        self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
+        self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
+        
+        if self.cfg.prior_hierarchical_bgs:
+            self.groups = [
+                [0, 1, 2, 3, 4, 5, 6, 7, 8], 
+                [0, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+            ]
+            self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
+            
+        if self.cfg.prior_topo_cldice:
+            self.cldice_loss = SoftclDiceLoss()
+            
+        if self.cfg.prior_shape_boundary:
+            self.boundary_loss = BoundaryLoss()
+            
+        if self.cfg.prior_spatial_adj:
+            self.adj_loss = SoftAdjacencyLoss(get_coronary_adjacency_matrix(self.num_classes))
+
+        self.val_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
+        self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
+        self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
+        self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
+
+    def _calculate_in_channels(self):
+        c = 1
+        if getattr(self.cfg, "in_use_bg", False): c += 1
+        if self.cfg.in_use_vesselness: c += 1
+        if self.cfg.in_use_side: c += 1
+        if self.cfg.in_use_coords: c += 2
+        return c
+
+    def _build_model(self):
+        if self.cfg.model_name == "unet":
+            return UNet(
+                spatial_dims=2, in_channels=self.in_channels, out_channels=self.num_classes,
+                channels=(64, 128, 256, 512, 1024), strides=(2, 2, 2, 2), num_res_units=2
+            )
+        elif self.cfg.model_name == "attention_unet":
+            return AttentionUnet(
+                spatial_dims=2, in_channels=self.in_channels, out_channels=self.num_classes,
+                channels=(64, 128, 256, 512, 1024), strides=(2, 2, 2, 2)
+            )
+        elif self.cfg.model_name == "segresnet":
+            return SegResNet(
+                spatial_dims=2, in_channels=self.in_channels, out_classes=self.num_classes
+            )
+        elif self.cfg.model_name == "deeplab":
+            weights = DeepLabV3_ResNet50_Weights.DEFAULT
+            model = deeplabv3_resnet50(weights=weights)
+            
+            if self.in_channels != 3:
+                old_conv = model.backbone.conv1
+                model.backbone.conv1 = nn.Conv2d(
+                    self.in_channels, old_conv.out_channels, 
+                    kernel_size=old_conv.kernel_size, stride=old_conv.stride, 
+                    padding=old_conv.padding, bias=False
+                )
+            
+            model.classifier = DeepLabHead(2048, self.num_classes)
+            if hasattr(model, 'aux_classifier') and model.aux_classifier is not None:
+                model.aux_classifier = FCNHead(1024, self.num_classes)
+                
+            return model
+
+        elif self.cfg.model_name == "swinunetr":
+            return SwinUNETR(
+                in_channels=self.in_channels, out_channels=self.num_classes,
+                feature_size=24, spatial_dims=2
+            )
+
+        elif self.cfg.model_name == "segformer":
+            config = SegformerConfig(num_channels=self.in_channels, num_labels=self.num_classes)
+            return SegformerForSemanticSegmentation(config)
+
+        elif self.cfg.model_name == "mednext":
+            return MedNeXt(
+                spatial_dims=2, 
+                in_channels=self.in_channels,
+                out_channels=self.num_classes,
+            )
+        else:
+            raise ValueError(f"Unknown model: {self.cfg.model_name}")
+
+    def _append_coords(self, x):
+        B, _, H, W = x.shape
+        y_coords = torch.linspace(-1, 1, steps=H, device=x.device, dtype=x.dtype)
+        x_coords = torch.linspace(-1, 1, steps=W, device=x.device, dtype=x.dtype)
+        y_grid = y_coords.view(1, 1, H, 1).expand(B, 1, H, W)
+        x_grid = x_coords.view(1, 1, 1, W).expand(B, 1, H, W)
+        return torch.cat([x, x_grid, y_grid], dim=1)
+
+    def _prepare_input(self, batch):
+        components = []
+        
+        if self.cfg.in_use_dsa and "dsa" in batch:
+            components.append(batch["dsa"])
+        else:
+            components.append(batch["image"])
+            
+        if getattr(self.cfg, "in_use_bg", False) and "bg" in batch:
+            components.append(batch["bg"])
+            
+        if self.cfg.in_use_vesselness and "image_vesselness" in batch:
+            components.append(batch["image_vesselness"])
+            
+        if self.cfg.in_use_side and "side" in batch:
+            B, _, H, W = batch["image"].shape
+            side_map = batch["side"].view(B, 1, 1, 1).expand(B, 1, H, W).float()
+            components.append(side_map)
+            
+        x = torch.cat(components, dim=1)
+        
+        if self.cfg.in_use_coords:
+            x = self._append_coords(x)
+            
+        return x, batch["label"]
+
+    def _update_ema(self):
+        self.ema_step += 1
+        decay = min(self.ema_decay, 1.0 - 1.0 / self.ema_step.item())
+        with torch.no_grad():
+            for ema_v, model_v in zip(self.ema_generator.parameters(), self.generator.parameters()):
+                ema_v.lerp_(model_v, weight=1.0 - decay)
+            for ema_b, model_b in zip(self.ema_generator.buffers(), self.generator.buffers()):
+                if ema_b is self.ema_step: continue
+                if ema_b.is_floating_point():
+                    ema_b.lerp_(model_b, weight=1.0 - decay)
+                else:
+                    ema_b.copy_(model_b)
+
+    def forward(self, x, use_ema=False):
+        model = self.ema_generator if use_ema and self.cfg.use_ema else self.generator
+        out = model(x)
+        if hasattr(out, "logits"):
+            logits = out.logits
+            if logits.shape[-2:] != x.shape[-2:]:
+                logits = F.interpolate(
+                    logits, 
+                    size=x.shape[-2:], 
+                    mode="bilinear", 
+                    align_corners=False
+                )
+            return logits
+        if isinstance(out, dict):
+            return out['out']
+        if isinstance(out, (list, tuple)):
+            return out[0]
+            
+        return out
+
+    def training_step(self, batch, batch_idx):
+        x, y = self._prepare_input(batch)
+        y_indices = torch.argmax(y, dim=1)
+        
+        if self.cfg.use_mixup and torch.rand(1).item() > 0.5:
+            B, C, H, W = x.shape
+            lam = np.random.beta(0.5, 0.5)
+            cut_w, cut_h = int(W * np.sqrt(1. - lam)), int(H * np.sqrt(1. - lam))
+            cx, cy = np.random.randint(W), np.random.randint(H)
+            bbx1, bby1 = np.clip(cx - cut_w // 2, 0, W), np.clip(cy - cut_h // 2, 0, H)
+            bbx2, bby2 = np.clip(cx + cut_w // 2, 0, W), np.clip(cy + cut_h // 2, 0, H)
+            
+            rand_idx = torch.randperm(B).to(x.device)
+            x[:, :, bby1:bby2, bbx1:bbx2] = x[rand_idx, :, bby1:bby2, bbx1:bbx2]
+            y[:, :, bby1:bby2, bbx1:bbx2] = y[rand_idx, :, bby1:bby2, bbx1:bbx2]
+            y_indices = torch.argmax(y, dim=1)
+
+        logits = self.forward(x, use_ema=False)
+        probs = F.softmax(logits, dim=1) 
+        
+        loss_ce = F.cross_entropy(logits, y_indices)
+        loss_dice = self.dice_loss(logits, y)
+        log_metrics = {"train/ce": loss_ce, "train/dice": loss_dice}
+
+        if self.cfg.use_small_loss_trick and self.current_epoch < 20:
+            loss_ce_flat = loss_ce.view(-1)
+            keep_ratio = 0.7 
+            num_keep = int(keep_ratio * loss_ce_flat.shape[0])
+            small_losses, _ = torch.topk(loss_ce_flat, num_keep, largest=False)
+            loss_ce = small_losses.mean()
+
+        loss_g = loss_dice
+        
+        if self.cfg.prior_hierarchical_bgs:
+            loss_bgs = self.bgs_loss(logits, y_indices)
+            loss_g += loss_bgs
+            log_metrics["train/bgs"] = loss_bgs
+        else:
+            loss_g += loss_ce
+
+        if self.cfg.prior_topo_cldice:
+            max_probs, _ = torch.max(probs, dim=1, keepdim=True)
+            conf_mask = (max_probs > 0.8).float()
+            loss_cldice = self.cldice_loss(probs[:, 1:] * conf_mask, y[:, 1:] * conf_mask)
+            loss_g += 0.1 * loss_cldice
+            log_metrics["train/cldice"] = loss_cldice
+            
+        if self.cfg.prior_shape_boundary:
+            loss_boundary = self.boundary_loss(probs, y)
+            loss_g += 1.0 * loss_boundary
+            log_metrics["train/boundary"] = loss_boundary
+
+        if self.cfg.prior_spatial_adj:
+            loss_adj = self.adj_loss(probs)
+            loss_g += 0.1 * loss_adj
+            log_metrics["train/adjacency"] = loss_adj
+
+        self.log_dict(log_metrics, on_step=False, on_epoch=True)
+        return loss_g
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        if self.cfg.use_ema:
+            self._update_ema()
+
+    def validation_step(self, batch, batch_idx):
+        self.ema_generator.eval()
+        x, y = self._prepare_input(batch)
+        y_indices = torch.argmax(y, dim=1)
+        
+        logits = self.forward(x, use_ema=True)
+        preds = F.softmax(logits, dim=1)
+        pred_indices = torch.argmax(preds, dim=1)
+        
+        self.val_f1.update(pred_indices, y_indices)
+        self.val_f1_perclass.update(pred_indices, y_indices)
+        self.log("val/f1", self.val_f1, on_epoch=True)
+        
+        val_dice = self.dice_loss(logits, y)
+        self.log("val/dice", val_dice, on_epoch=True, prog_bar=True)
+        
+        if batch_idx == 0:
+            orig_img = batch.get("image", x)[:, 0:1]
+            if self.current_epoch % 5 == 0:
+                def get_side(ix):
+                    if "side" in batch:
+                        return "left" if batch["side"][ix, 0, 0, 0].item() == 0 else "right"
+                    return "unknown"
+                
+                num_vis = min(3, x.size(0))
+                for i in range(num_vis):
+                    self._visualize_overlay(orig_img[i:i+1], y[i:i+1], preds[i:i+1], get_side(i))
+                    
+
+    def on_validation_epoch_end(self):
+        per_class_scores = self.val_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("val/f1_fg_mean", valid_fg_scores.mean())
+
+        for i, score in enumerate(per_class_scores):
+            if i == 0: continue
+            self.log(f"val/per_class_f1/cls_{i}", score)
+
+        for group_name, channels in ANATOMY_GROUPS.items():
+            valid_scores = [per_class_scores[c] for c in channels if not torch.isnan(per_class_scores[c])]
+            if valid_scores:
+                group_f1 = torch.stack(valid_scores).mean()
+                self.log(f"val/grouped_f1/{group_name}", group_f1)
+
+        self.val_f1_perclass.reset()
+
+    def test_step(self, batch, batch_idx):
+        self.ema_generator.eval()
+        x, y = self._prepare_input(batch)
+        y_indices = torch.argmax(y, dim=1)
+
+        logits = self.forward(x, use_ema=True)
+        preds = F.softmax(logits, dim=1)
+        pred_indices = torch.argmax(preds, dim=1)
+
+        self.test_f1.update(pred_indices, y_indices)
+        self.test_f1_perclass.update(pred_indices, y_indices)
+        self.log("test/f1", self.test_f1, on_epoch=True)
+
+        test_dice_loss = self.dice_loss(logits, y)
+        self.log("test/dice_loss", test_dice_loss, on_epoch=True)
+
+        preds_onehot = F.one_hot(pred_indices, num_classes=self.num_classes).permute(0, 3, 1, 2).float()
+
+        if self.cfg.prior_topo_cldice:
+            test_cldice_loss = self.cldice_loss(preds_onehot[:, 1:], y[:, 1:])
+            test_cldice_score = 1.0 - test_cldice_loss
+            self.log("test/cldice_score", test_cldice_score, on_epoch=True)
+
+        dice_metric = DiceMetric(include_background=False, reduction="mean")
+        dice_score = dice_metric(y_pred=preds_onehot, y=y)
+        self.log("test/dice_score", torch.nanmean(dice_score), on_epoch=True)
+
+        hd95_metric = HausdorffDistanceMetric(include_background=False, percentile=95, reduction="mean")
+        hd95_score = hd95_metric(y_pred=preds_onehot, y=y)
+        self.log("test/hd95", torch.nanmean(hd95_score), on_epoch=True)
+
+    def on_test_epoch_end(self):
+        per_class_scores = self.test_f1_perclass.compute()
+        fg_scores = per_class_scores[1:]
+
+        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
+        if valid_fg_scores.numel() > 0:
+            self.log("test/f1_fg_mean", valid_fg_scores.mean())
+
+        for i, score in enumerate(per_class_scores):
+            self.log(f"test/per_class_f1/cls_{i}", score)
+
+        if hasattr(self, 'ANATOMY_GROUPS'):
+            for group_name, channels in ANATOMY_GROUPS.items():
+                valid_scores = [per_class_scores[c] for c in channels if c < len(per_class_scores) and not torch.isnan(per_class_scores[c])]
+                if valid_scores:
+                    group_f1 = torch.stack(valid_scores).mean()
+                    self.log(f"test/grouped_f1/{group_name}", group_f1)
+
+        self.test_f1.reset()
+        self.test_f1_perclass.reset()
+
+    def _visualize_overlay(self, img, gt, pred, side, title_suffix=""):
+        img_np = img[0, 0].cpu().numpy()
+        
+        def to_map(tensor):
+            m = torch.argmax(tensor[0], dim=0) 
+            max_probs = tensor[0].max(dim=0)[0]
+            mask = (max_probs > 0.5) 
+            return (m * mask).cpu().numpy()
+
+        gt_map, pred_map = to_map(gt), to_map(pred)
+        
+        fig, axes = plt.subplots(1, 2, figsize=(12, 6))
+        num_vessels = self.num_classes - 1
+
+        for ax, m, title in zip(axes, [gt_map, pred_map], ["Ground Truth", f"Prediction {side} {title_suffix}"]):
+            ax.imshow(img_np, cmap='gray')
+            ax.imshow(
+                np.ma.masked_where(m == 0, m), 
+                cmap='tab20', 
+                alpha=0.5, 
+                vmin=1, 
+                vmax=num_vessels
+            )
+            ax.set_title(title)
+            ax.axis('off')
+        
+        plt.show() 
+        plt.close()
+
+    def configure_optimizers(self):
+        opt_g = torch.optim.AdamW(self.generator.parameters(), lr=self.hparams.lr_g, betas=(0.5, 0.999))
+        sch_g = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(opt_g, T_0=20, T_mult=1, eta_min=1e-6)
+        return [opt_g], [sch_g]

@@ -10,7 +10,7 @@ from pathlib import Path
 from monai.transforms import MapTransform
 
 class LoadCARDIAGd(MapTransform):
-    def __init__(self, keys, num_classes=16):
+    def __init__(self, keys, num_classes=26):
         super().__init__(keys)
         self.num_classes = num_classes
 
@@ -32,6 +32,17 @@ class LoadCARDIAGd(MapTransform):
             # merge
             "14": 15, "14a": 15, "14b": 15
         }
+        self.class_map = {
+            # RCA
+            "01": 1, "02":2, "03": 3, "04": 4, 
+            "16": 5, "16a": 6, "16b": 7, "16c": 8,
+            # LCA
+            "05": 9, 
+            # LAD
+            "06": 10, "07": 11, "08": 12, "09": 13, "09a": 14, "10": 15, "10a": 16, "11": 17, "12": 18, "12a": 19, "12b": 20,
+            "13": 21, "14": 22, "14a": 23, "14b": 24, "15": 25
+        }
+
 
     def __call__(self, data):
         d = dict(data)
@@ -40,6 +51,9 @@ class LoadCARDIAGd(MapTransform):
         img = cv2.imread(str(dir_path / "img.png"), cv2.IMREAD_GRAYSCALE)
         d["image"] = np.expand_dims(img, 0).astype(np.float32) / 255.0 # [1, H, W]
         
+        bg = cv2.imread(str(dir_path / "background.png"), cv2.IMREAD_GRAYSCALE)
+        d["bg"] = np.expand_dims(bg, 0).astype(np.float32) / 255.0 # [1, H, W]
+
         bin_path = dir_path / "binary.png"
         if bin_path.exists():
             bin_mask = cv2.imread(str(bin_path), cv2.IMREAD_GRAYSCALE)
@@ -61,4 +75,5 @@ class LoadCARDIAGd(MapTransform):
         label[0] = (fg_mask == 0).astype(np.float32)
         import torch
         d["label"] = torch.from_numpy(label)
+        d["dsa"] = d["image"] - d["bg"]
         return d
