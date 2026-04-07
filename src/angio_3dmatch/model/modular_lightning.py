@@ -186,7 +186,8 @@ class GeoCoroModule(pl.LightningModule):
 
     def _calculate_in_channels(self):
         c = 1
-        if getattr(self.cfg, "in_use_bg", False): c += 1
+        if self.cfg.in_use_dsa: c += 1
+        if self.cfg.in_use_bg: c += 1
         if self.cfg.in_use_vesselness: c += 1
         if self.cfg.in_use_side: c += 1
         if self.cfg.in_use_coords: c += 2
@@ -255,12 +256,12 @@ class GeoCoroModule(pl.LightningModule):
     def _prepare_input(self, batch):
         components = []
         
+        components.append(batch["image"])
+
         if self.cfg.in_use_dsa and "dsa" in batch:
             components.append(batch["dsa"])
-        else:
-            components.append(batch["image"])
             
-        if getattr(self.cfg, "in_use_bg", False) and "bg" in batch:
+        if self.cfg.in_use_bg and "bg" in batch:
             components.append(batch["bg"])
             
         if self.cfg.in_use_vesselness and "image_vesselness" in batch:
