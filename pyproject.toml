@@ -15,6 +15,7 @@ dependencies = [
     "pytorch-lightning>=2.6.1",
     "pytorch-metric-learning>=2.9.0",
     "scikit-image>=0.26.0",
+    "segmentation-models-pytorch>=0.5.0",
     "tensorboard>=2.20.0",
     "torchvision>=0.25.0",
     "tornado>=6.5.4",

@@ -4,6 +4,7 @@ import torch.nn.functional as F
 import pytorch_lightning as pl
 import matplotlib.pyplot as plt
 import numpy as np
+import segmentation_models_pytorch as smp
 
 # --- Importy architektur ---
 from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt
@@ -242,6 +243,53 @@ class GeoCoroModule(pl.LightningModule):
                 in_channels=self.in_channels,
                 out_channels=self.num_classes,
             )
+        elif self.cfg.model_name == "deeplabv3plus":
+            return smp.DeepLabV3Plus(
+                encoder_name="resnet50",
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+        elif self.cfg.model_name == "convnext_deeplab":
+            return smp.DeepLabV3Plus(
+                encoder_name="tu-convnext_base", 
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+        elif self.cfg.model_name == "deeplabv3plus_os8":
+            return smp.DeepLabV3Plus(
+                encoder_name="resnet50",
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+                encoder_output_stride=8 
+            )
+        elif self.cfg.model_name == "pspnet":
+            return smp.PSPNet(
+                encoder_name="resnet50",
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+        elif self.cfg.model_name == "fpn":
+            return smp.FPN(
+                encoder_name="resnet50",
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+            
+        # 4. UperNet (SOTA: Połączenie PPM z FPN) - Gotowiec z HuggingFace
+        elif self.cfg.model_name == "upernet":
+            from transformers import UperNetForSemanticSegmentation, UperNetConfig
+            # HuggingFace ma świetnego, czysto konwolucyjnego UperNeta z ResNetem
+            config = UperNetConfig(
+                backbone="resnet50",
+                num_labels=self.num_classes,
+                num_channels=self.in_channels
+            )
+            return UperNetForSemanticSegmentation(config)
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 

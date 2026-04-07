@@ -3,7 +3,7 @@ import argparse
 
 from clearml import Task
 from pytorch_lightning import Trainer
-from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 
 
 def trainer_args():
@@ -24,6 +24,14 @@ def train_with_clearml(task_name, *args, tags=None):
 def train(task_name, model, dm, args):
     torch.set_float32_matmul_precision('medium')
 
+    early_stop_callback = EarlyStopping(
+            monitor="val/f1_fg_mean",
+            patience=50,
+            verbose=True,
+            mode="max",
+            strict=True
+        )
+
     checkpoint_callback = ModelCheckpoint(
         dirpath='checkpoints',
         filename=task_name + '-epoch-{epoch:02d}',
@@ -32,7 +40,7 @@ def train(task_name, model, dm, args):
     )
     trainer = Trainer(
         max_epochs=args.max_epochs,
-        callbacks=[checkpoint_callback],
+        callbacks=[checkpoint_callback, early_stop_callback],
         accelerator="gpu",
         devices=-1,
         strategy="ddp_find_unused_parameters_true"
