@@ -35,6 +35,12 @@ class CARDIAGDataModule(pl.LightningDataModule):
             transform=get_transforms("train")
         )
         
+        self.val_ds = CARDIAGDataset(
+            data_root=self.data_root, 
+            split_file="val_split.txt", 
+            transform=get_transforms("val")
+        )
+
         self.test_ds = CARDIAGDataset(
             data_root=self.data_root, 
             split_file="test_split.txt", 
@@ -49,7 +55,7 @@ class CARDIAGDataModule(pl.LightningDataModule):
     
     def val_dataloader(self):
         return DataLoader(
-            self.test_ds, batch_size=self.batch_size, 
+            self.val_ds, batch_size=self.batch_size, 
             shuffle=False, num_workers=self.num_workers, pin_memory=True
         )
 

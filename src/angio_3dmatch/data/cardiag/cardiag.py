@@ -10,7 +10,7 @@ from pathlib import Path
 from monai.transforms import MapTransform
 
 class LoadCARDIAGd(MapTransform):
-    def __init__(self, keys, num_classes=26):
+    def __init__(self, keys, num_classes=27):
         super().__init__(keys)
         self.num_classes = num_classes
 
@@ -40,9 +40,10 @@ class LoadCARDIAGd(MapTransform):
             "05": 9, 
             # LAD
             "06": 10, "07": 11, "08": 12, "09": 13, "09a": 14, "10": 15, "10a": 16, "11": 17, "12": 18, "12a": 19, "12b": 20,
-            "13": 21, "14": 22, "14a": 23, "14b": 24, "15": 25
+            "13": 21, "14": 22, "14a": 23, "14b": 24, "15": 25,
+            # OTHER
+            "catheter": 26,
         }
-
 
     def __call__(self, data):
         d = dict(data)
@@ -53,6 +54,9 @@ class LoadCARDIAGd(MapTransform):
         
         bg = cv2.imread(str(dir_path / "background.png"), cv2.IMREAD_GRAYSCALE)
         d["bg"] = np.expand_dims(bg, 0).astype(np.float32) / 255.0 # [1, H, W]
+
+        unc = cv2.imread(str(dir_path / "uncertainty.png"), cv2.IMREAD_GRAYSCALE)
+        d["uncertainty"] = np.expand_dims(unc, 0).astype(np.float32) / 255.0
 
         bin_path = dir_path / "binary.png"
         if bin_path.exists():

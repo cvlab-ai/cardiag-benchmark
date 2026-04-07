@@ -8,7 +8,7 @@ import numpy as np
 # --- Importy architektur ---
 from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt
 from monai.metrics import DiceMetric, HausdorffDistanceMetric
-from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss
+from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss, MaskedDiceLoss
 from torchmetrics.classification import MulticlassF1Score 
 from dataclasses import dataclass
 from typing import Literal
@@ -43,7 +43,7 @@ class GeoCoroConfig:
     # --- Input Priors ---
     in_use_dsa: bool = False
     in_use_bg: bool = False
-    in_use_vesselness: bool = False      
+    in_use_vesselness: bool = False    
     in_use_side: bool = False            
     in_use_coords: bool = False          
 
@@ -61,6 +61,7 @@ class GeoCoroConfig:
     use_ema: bool = True
     use_mixup: bool = False
     use_small_loss_trick: bool = False
+    use_uncertainty_masks: bool = False
 
 
 class BalancedGroupSoftmaxLoss(nn.Module):
@@ -97,19 +98,17 @@ class BalancedGroupSoftmaxLoss(nn.Module):
         return loss / max(valid_groups, 1)
 
 
-def get_coronary_adjacency_matrix(num_classes=26):
+def get_coronary_adjacency_matrix(num_classes=27):
     adj = torch.ones((num_classes, num_classes))
-    
     def allow_neighbors(i, j):
         adj[i, j] = 0.0
         adj[j, i] = 0.0
-
     adj.fill_diagonal_(0.0) 
-    
     for i in range(num_classes):
         adj[i, 0] = 0.0
         adj[0, i] = 0.0
-
+        adj[i, 26] = 0.0
+        adj[26, i] = 0.0
     allow_neighbors(1, 2); allow_neighbors(2, 3); allow_neighbors(3, 4); allow_neighbors(4, 5)
     allow_neighbors(5, 6); allow_neighbors(6, 7); allow_neighbors(7, 8)
     allow_neighbors(9, 10) 
@@ -146,7 +145,7 @@ class GeoCoroModule(pl.LightningModule):
     def __init__(self, lr_g=1e-4, cfg=GeoCoroConfig()):
         super().__init__()
         self.save_hyperparameters()
-        self.num_classes = 26 
+        self.num_classes = 27 
         self.cfg = cfg
         
         self.in_channels = self._calculate_in_channels()
@@ -161,6 +160,7 @@ class GeoCoroModule(pl.LightningModule):
         self.ema_decay = 0.999
 
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
+        self.dice_masked_loss = MaskedDiceLoss(softmax=True, batch=True, include_background=False)
         self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
         
         if self.cfg.prior_hierarchical_bgs:
@@ -332,7 +332,11 @@ class GeoCoroModule(pl.LightningModule):
         probs = F.softmax(logits, dim=1) 
         
         loss_ce = F.cross_entropy(logits, y_indices)
-        loss_dice = self.dice_loss(logits, y)
+        if self.cfg.use_uncertainty_masks:
+            loss_dice = self.dice_masked_loss(logits, y, batch["uncertainty"])
+        else:
+            loss_dice = self.dice_loss(logits, y)
+
         log_metrics = {"train/ce": loss_ce, "train/dice": loss_dice}
 
         if self.cfg.use_small_loss_trick and self.current_epoch < 20:
@@ -341,7 +345,7 @@ class GeoCoroModule(pl.LightningModule):
             num_keep = int(keep_ratio * loss_ce_flat.shape[0])
             small_losses, _ = torch.topk(loss_ce_flat, num_keep, largest=False)
             loss_ce = small_losses.mean()
-
+    
         loss_g = loss_dice
         
         if self.cfg.prior_hierarchical_bgs:
