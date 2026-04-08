@@ -7,7 +7,7 @@ import numpy as np
 import segmentation_models_pytorch as smp
 
 # --- Importy architektur ---
-from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt
+from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt, DynUNet
 from monai.metrics import DiceMetric, HausdorffDistanceMetric
 from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss, MaskedDiceLoss
 from torchmetrics.classification import MulticlassF1Score 
@@ -226,17 +226,14 @@ class GeoCoroModule(pl.LightningModule):
                 model.aux_classifier = FCNHead(1024, self.num_classes)
                 
             return model
-
         elif self.cfg.model_name == "swinunetr":
             return SwinUNETR(
                 in_channels=self.in_channels, out_channels=self.num_classes,
                 feature_size=24, spatial_dims=2
             )
-
         elif self.cfg.model_name == "segformer":
             config = SegformerConfig(num_channels=self.in_channels, num_labels=self.num_classes)
             return SegformerForSemanticSegmentation(config)
-
         elif self.cfg.model_name == "mednext":
             return MedNeXt(
                 spatial_dims=2, 
@@ -257,13 +254,12 @@ class GeoCoroModule(pl.LightningModule):
                 in_channels=self.in_channels,
                 classes=self.num_classes,
             )
-        elif self.cfg.model_name == "deeplabv3plus_os8":
+        elif self.cfg.model_name == "convnextv2_deeplab":
             return smp.DeepLabV3Plus(
-                encoder_name="resnet50",
+                encoder_name="tu-convnext_base", 
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
                 classes=self.num_classes,
-                encoder_output_stride=8 
             )
         elif self.cfg.model_name == "pspnet":
             return smp.PSPNet(
@@ -279,17 +275,80 @@ class GeoCoroModule(pl.LightningModule):
                 in_channels=self.in_channels,
                 classes=self.num_classes,
             )
-            
-        # 4. UperNet (SOTA: Połączenie PPM z FPN) - Gotowiec z HuggingFace
         elif self.cfg.model_name == "upernet":
             from transformers import UperNetForSemanticSegmentation, UperNetConfig
-            # HuggingFace ma świetnego, czysto konwolucyjnego UperNeta z ResNetem
             config = UperNetConfig(
                 backbone="resnet50",
                 num_labels=self.num_classes,
                 num_channels=self.in_channels
             )
             return UperNetForSemanticSegmentation(config)
+        elif self.cfg.model_name == "xrayvision_unet":
+            import torchxrayvision as xrv
+            model = smp.Unet(
+                encoder_name="densenet121",
+                encoder_weights=None,
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+            xrv_model = xrv.models.DenseNet(weights="densenet121-res224-all")
+            xrv_state_dict = xrv_model.features.state_dict()
+            model.encoder.load_state_dict({f"features.{k}": v for k, v in xrv_state_dict.items()})
+            return model
+        elif self.cfg.model_name == "radimagenet_deeplab":
+            model = smp.DeepLabV3Plus(
+                encoder_name="resnet50",
+                encoder_weights=None,
+                in_channels=self.in_channels,
+                classes=self.num_classes,
+            )
+            weights_path = "./RadResNet50.pt"
+            rad_weights = torch.load(weights_path, map_location="cpu")
+            mapped_weights = {}
+            for k, v in rad_weights.items():
+                k = k.replace('module.', '')
+                k = k.replace('backbone.0', 'conv1')
+                k = k.replace('backbone.1', 'bn1')
+                k = k.replace('backbone.4', 'layer1')
+                k = k.replace('backbone.5', 'layer2')
+                k = k.replace('backbone.6', 'layer3')
+                k = k.replace('backbone.7', 'layer4')
+                if k.startswith(('conv1', 'bn1', 'layer1', 'layer2', 'layer3', 'layer4')):
+                    mapped_weights[k] = v
+
+            if 'conv1.weight' in mapped_weights:
+                ckpt_conv1 = mapped_weights['conv1.weight'] # Oczekiwane: [64, 3, 7, 7]
+                if ckpt_conv1.shape[1] != self.in_channels:
+                    if self.in_channels == 1:
+                        mapped_weights['conv1.weight'] = ckpt_conv1.sum(dim=1, keepdim=True)
+                    else:
+                        new_conv1 = torch.zeros((ckpt_conv1.shape[0], self.in_channels, 7, 7), dtype=ckpt_conv1.dtype)
+                        min_c = min(ckpt_conv1.shape[1], self.in_channels)
+                        new_conv1[:, :min_c, :, :] = ckpt_conv1[:, :min_c, :, :]
+                        if self.in_channels > 3:
+                            new_conv1[:, 3:, :, :] = ckpt_conv1.mean(dim=1, keepdim=True).repeat(1, self.in_channels - 3, 1, 1)
+                        mapped_weights['conv1.weight'] = new_conv1
+
+            model.encoder.load_state_dict(mapped_weights)
+            return model
+        elif self.cfg.model_name == "nnunet":
+            strides = [[1, 1], [2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]
+            kernels = [[3, 3], [3, 3], [3, 3], [3, 3], [3, 3], [3, 3]]
+            upsample_kernels = strides[1:]
+            return DynUNet(
+                spatial_dims=2,
+                in_channels=self.in_channels,
+                out_channels=self.num_classes,
+                kernel_size=kernels,
+                strides=strides,
+                upsample_kernel_size=upsample_kernels,
+                filters=[64, 128, 256, 512, 1024, 1024],
+                norm_name=("INSTANCE", {"affine": True}),
+                act_name=("leakyrelu", {"inplace": True, "negative_slope": 0.01}),
+                deep_supervision=False,
+                deep_supr_num=1,
+                res_block=False
+            )
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 

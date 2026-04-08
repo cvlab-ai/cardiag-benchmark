@@ -18,6 +18,7 @@ dependencies = [
     "segmentation-models-pytorch>=0.5.0",
     "tensorboard>=2.20.0",
     "torchvision>=0.25.0",
+    "torchxrayvision>=1.4.0",
     "tornado>=6.5.4",
     "transformers>=5.5.0",
 ]
