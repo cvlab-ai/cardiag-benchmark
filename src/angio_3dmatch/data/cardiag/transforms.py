@@ -7,7 +7,30 @@ from ..vesselness import VesselnessFilterd
 from .cardiag import LoadCARDIAGd
 
 
-def get_transforms(stage: str = "train"):
+class RandPhysicsBackgroundMixd(MapTransform):
+    def __init__(self, keys, prob=0.5, alpha_range=(0.4, 1.0), allow_missing_keys=False):
+        super().__init__(keys, allow_missing_keys)
+        self.prob = prob
+        self.alpha_range = alpha_range
+
+    def __call__(self, data):
+        d = dict(data)
+        if "bg" not in d or np.random.rand() > self.prob:
+            return d
+
+        img = d[self.keys[0]]
+        bg = d[self.keys[1]]
+        mask = d[self.keys[2]]
+
+        mask_bin = (mask > 0).astype(np.float32)
+        alpha = np.random.uniform(self.alpha_range[0], self.alpha_range[1])
+
+        new_img = bg * (1.0 - mask_bin) + (img * alpha + bg * (1.0 - alpha)) * mask_bin
+        d[self.keys[0]] = new_img.astype(np.float32)
+        
+        return d
+
+def get_transforms(stage: str = "train", use_physics_bg_mix: bool = False):
     nodes = [
         LoadCARDIAGd(keys=["image", "label", "binary_mask"]),
         # Rotate90d(keys=["label", "binary_mask"], k=3, spatial_axes=(0, 1)),
@@ -18,6 +41,12 @@ def get_transforms(stage: str = "train"):
         nodes.extend([
             RandRotated(keys=["image", "label", "binary_mask"], range_x=0.3, prob=0.5, mode=["bilinear", "nearest", "nearest"]),
             Rand2DElasticd(keys=["image", "label", "binary_mask"], spacing=(40, 40), magnitude_range=(1, 1), prob=0.2, mode=["bilinear", "nearest", "nearest"]),
+        ])
+        if use_physics_bg_mix:
+            nodes.append(
+                RandPhysicsBackgroundMixd(keys=["image", "bg", "binary_mask"], prob=0.5, alpha_range=(0.4, 0.9))
+            )
+        nodes.extend([
             RandAdjustContrastd(keys=["image"], prob=0.5, gamma=(0.7, 1.5)),
             RandGaussianNoised(keys=["image"], prob=0.2),
             RandZoomd(

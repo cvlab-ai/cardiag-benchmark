@@ -63,6 +63,12 @@ class GeoCoroConfig:
     use_mixup: bool = False
     use_small_loss_trick: bool = False
     use_uncertainty_masks: bool = False
+    
+    # --- Output ---
+    use_uncertainty_head: bool = False
+
+    # Other
+    use_physics_bg_mix: bool = False
 
 
 class BalancedGroupSoftmaxLoss(nn.Module):
@@ -195,19 +201,21 @@ class GeoCoroModule(pl.LightningModule):
         return c
 
     def _build_model(self):
+        out_ch = self.num_classes + 1 if self.cfg.use_uncertainty_head else self.num_classes
+        
         if self.cfg.model_name == "unet":
             return UNet(
-                spatial_dims=2, in_channels=self.in_channels, out_channels=self.num_classes,
+                spatial_dims=2, in_channels=self.in_channels, out_channels=out_ch,
                 channels=(64, 128, 256, 512, 1024), strides=(2, 2, 2, 2), num_res_units=2
             )
         elif self.cfg.model_name == "attention_unet":
             return AttentionUnet(
-                spatial_dims=2, in_channels=self.in_channels, out_channels=self.num_classes,
+                spatial_dims=2, in_channels=self.in_channels, out_channels=out_ch,
                 channels=(64, 128, 256, 512, 1024), strides=(2, 2, 2, 2)
             )
         elif self.cfg.model_name == "segresnet":
             return SegResNet(
-                spatial_dims=2, in_channels=self.in_channels, out_classes=self.num_classes
+                spatial_dims=2, in_channels=self.in_channels, out_classes=out_ch
             )
         elif self.cfg.model_name == "deeplab":
             weights = DeepLabV3_ResNet50_Weights.DEFAULT
@@ -221,65 +229,65 @@ class GeoCoroModule(pl.LightningModule):
                     padding=old_conv.padding, bias=False
                 )
             
-            model.classifier = DeepLabHead(2048, self.num_classes)
+            model.classifier = DeepLabHead(2048, out_ch)
             if hasattr(model, 'aux_classifier') and model.aux_classifier is not None:
-                model.aux_classifier = FCNHead(1024, self.num_classes)
+                model.aux_classifier = FCNHead(1024, out_ch)
                 
             return model
         elif self.cfg.model_name == "swinunetr":
             return SwinUNETR(
-                in_channels=self.in_channels, out_channels=self.num_classes,
+                in_channels=self.in_channels, out_channels=out_ch,
                 feature_size=24, spatial_dims=2
             )
         elif self.cfg.model_name == "segformer":
-            config = SegformerConfig(num_channels=self.in_channels, num_labels=self.num_classes)
+            config = SegformerConfig(num_channels=self.in_channels, num_labels=out_ch)
             return SegformerForSemanticSegmentation(config)
         elif self.cfg.model_name == "mednext":
             return MedNeXt(
                 spatial_dims=2, 
                 in_channels=self.in_channels,
-                out_channels=self.num_classes,
+                out_channels=out_ch,
             )
         elif self.cfg.model_name == "deeplabv3plus":
             return smp.DeepLabV3Plus(
                 encoder_name="resnet50",
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
         elif self.cfg.model_name == "convnext_deeplab":
             return smp.DeepLabV3Plus(
                 encoder_name="tu-convnext_base", 
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
         elif self.cfg.model_name == "convnextv2_deeplab":
             return smp.DeepLabV3Plus(
                 encoder_name="tu-convnext_base", 
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
         elif self.cfg.model_name == "pspnet":
             return smp.PSPNet(
                 encoder_name="resnet50",
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
         elif self.cfg.model_name == "fpn":
             return smp.FPN(
                 encoder_name="resnet50",
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
         elif self.cfg.model_name == "upernet":
             from transformers import UperNetForSemanticSegmentation, UperNetConfig
             config = UperNetConfig(
                 backbone="resnet50",
-                num_labels=self.num_classes,
+                num_labels=out_ch,
                 num_channels=self.in_channels
             )
             return UperNetForSemanticSegmentation(config)
@@ -289,7 +297,7 @@ class GeoCoroModule(pl.LightningModule):
                 encoder_name="densenet121",
                 encoder_weights=None,
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
             xrv_model = xrv.models.DenseNet(weights="densenet121-res224-all")
             xrv_state_dict = xrv_model.features.state_dict()
@@ -300,7 +308,7 @@ class GeoCoroModule(pl.LightningModule):
                 encoder_name="resnet50",
                 encoder_weights=None,
                 in_channels=self.in_channels,
-                classes=self.num_classes,
+                classes=out_ch,
             )
             weights_path = "./RadResNet50.pt"
             rad_weights = torch.load(weights_path, map_location="cpu")
@@ -317,7 +325,7 @@ class GeoCoroModule(pl.LightningModule):
                     mapped_weights[k] = v
 
             if 'conv1.weight' in mapped_weights:
-                ckpt_conv1 = mapped_weights['conv1.weight'] # Oczekiwane: [64, 3, 7, 7]
+                ckpt_conv1 = mapped_weights['conv1.weight']
                 if ckpt_conv1.shape[1] != self.in_channels:
                     if self.in_channels == 1:
                         mapped_weights['conv1.weight'] = ckpt_conv1.sum(dim=1, keepdim=True)
@@ -338,7 +346,7 @@ class GeoCoroModule(pl.LightningModule):
             return DynUNet(
                 spatial_dims=2,
                 in_channels=self.in_channels,
-                out_channels=self.num_classes,
+                out_channels=out_ch,
                 kernel_size=kernels,
                 strides=strides,
                 upsample_kernel_size=upsample_kernels,
@@ -437,6 +445,10 @@ class GeoCoroModule(pl.LightningModule):
             y_indices = torch.argmax(y, dim=1)
 
         logits = self.forward(x, use_ema=False)
+        if self.cfg.use_uncertainty_head:
+            logits_unc = logits[:, self.num_classes:, :, :]
+            logits = logits[:, :self.num_classes, :, :]
+
         probs = F.softmax(logits, dim=1) 
         
         loss_ce = F.cross_entropy(logits, y_indices)
@@ -480,6 +492,12 @@ class GeoCoroModule(pl.LightningModule):
             loss_g += 0.1 * loss_adj
             log_metrics["train/adjacency"] = loss_adj
 
+        if self.cfg.use_uncertainty_head:
+            gt_unc = batch["uncertainty"].float()
+            loss_unc = F.binary_cross_entropy_with_logits(logits_unc, gt_unc)
+            loss_g += 0.5 * loss_unc
+            log_metrics["train/unc_bce"] = loss_unc
+
         self.log_dict(log_metrics, on_step=False, on_epoch=True)
         return loss_g
 
@@ -493,6 +511,10 @@ class GeoCoroModule(pl.LightningModule):
         y_indices = torch.argmax(y, dim=1)
         
         logits = self.forward(x, use_ema=True)
+        if self.cfg.use_uncertainty_head:
+            logits = logits[:, :self.num_classes, :, :]
+
+
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
         
@@ -542,6 +564,8 @@ class GeoCoroModule(pl.LightningModule):
         y_indices = torch.argmax(y, dim=1)
 
         logits = self.forward(x, use_ema=True)
+        if self.cfg.use_uncertainty_head:
+            logits = logits[:, :self.num_classes, :, :]
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
 

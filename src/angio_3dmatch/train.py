@@ -21,12 +21,12 @@ def train_with_clearml(task_name, *args, tags=None):
     return model
 
 
-def train(task_name, model, dm, args):
+def train(task_name, model, dm, args, use_early_stopping=True):
     torch.set_float32_matmul_precision('medium')
 
     early_stop_callback = EarlyStopping(
             monitor="val/f1_fg_mean",
-            patience=50,
+            patience=100,
             verbose=True,
             mode="max",
             strict=True
@@ -38,9 +38,11 @@ def train(task_name, model, dm, args):
         save_top_k=-1,
         every_n_epochs=args.save_every_n_epochs,
     )
+    callbacks = [checkpoint_callback, early_stop_callback] if use_early_stopping else [checkpoint_callback]
+
     trainer = Trainer(
         max_epochs=args.max_epochs,
-        callbacks=[checkpoint_callback, early_stop_callback],
+        callbacks=callbacks,
         accelerator="gpu",
         devices=-1,
         strategy="ddp_find_unused_parameters_true"
