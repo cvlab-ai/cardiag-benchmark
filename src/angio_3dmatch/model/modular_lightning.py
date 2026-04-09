@@ -67,9 +67,6 @@ class GeoCoroConfig:
     # --- Output ---
     use_uncertainty_head: bool = False
 
-    # Other
-    use_physics_bg_mix: bool = False
-
 
 class BalancedGroupSoftmaxLoss(nn.Module):
     def __init__(self, group_splits, bg_weight=0.01, ignore_index=-100):

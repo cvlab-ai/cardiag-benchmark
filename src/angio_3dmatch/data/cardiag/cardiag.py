@@ -10,7 +10,7 @@ from pathlib import Path
 from monai.transforms import MapTransform
 
 class LoadCARDIAGd(MapTransform):
-    def __init__(self, keys, num_classes=27):
+    def __init__(self, keys, num_classes=27, num_intermediates=3):
         super().__init__(keys)
         self.num_classes = num_classes
 
@@ -44,6 +44,7 @@ class LoadCARDIAGd(MapTransform):
             # OTHER
             "catheter": 26,
         }
+        self.num_intermediates = num_intermediates
 
     def __call__(self, data):
         d = dict(data)
@@ -80,4 +81,28 @@ class LoadCARDIAGd(MapTransform):
         import torch
         d["label"] = torch.from_numpy(label)
         d["dsa"] = d["image"] - d["bg"]
+
+        kf_dir = dir_path / "other_keyframes"
+        if kf_dir.exists():
+            kf_paths = list(kf_dir.glob("*.png"))
+            kf_paths = sorted(kf_paths, key=lambda x: int(x.stem))
+            
+            if len(kf_paths) > 0:
+                indices = np.linspace(0, len(kf_paths) - 1, self.num_intermediates, dtype=int)
+                
+                frames = []
+                for idx in indices:
+                    f_img = cv2.imread(str(kf_paths[idx]), cv2.IMREAD_GRAYSCALE)
+                    frames.append(f_img)
+                
+                d["intermediate_frames"] = np.stack(frames, axis=0).astype(np.float32) / 255.0
+                
+                mid_idx = len(frames) // 2
+                d["intermediate_img"] = np.expand_dims(frames[mid_idx], 0).astype(np.float32) / 255.0
+            else:
+                self._apply_fallback_frames(d)
         return d
+    def _apply_fallback_frames(self, d):
+        d["intermediate_frames"] = np.repeat(d["image"], self.num_intermediates, axis=0)
+        d["intermediate_img"] = d["image"].copy()
+        raise UserWarning("calling _apply_fallback_frames")

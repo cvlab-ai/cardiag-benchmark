@@ -1,7 +1,7 @@
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader, Dataset
 from pathlib import Path
-from .transforms import get_transforms
+from .transforms import get_transforms, AugmentationConfig
 
 class CARDIAGDataset(Dataset):
     def __init__(self, data_root, split_file, transform=None):
@@ -22,18 +22,18 @@ class CARDIAGDataset(Dataset):
 
 
 class CARDIAGDataModule(pl.LightningDataModule):
-    def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, use_physics_bg_mix=False):
+    def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig()):
         super().__init__()
         self.data_root = data_root
         self.batch_size = batch_size
         self.num_workers = num_workers
-        self.use_physics_bg_mix = use_physics_bg_mix
+        self.cfg = cfg
 
     def setup(self, stage=None):
         self.train_ds = CARDIAGDataset(
             data_root=self.data_root, 
             split_file="train_split.txt", 
-            transform=get_transforms("train", self.use_physics_bg_mix)
+            transform=get_transforms("train", cfg=self.cfg)
         )
         
         self.val_ds = CARDIAGDataset(
