@@ -175,7 +175,7 @@ class GeoCoroModule(pl.LightningModule):
             self.bgs_loss = BalancedGroupSoftmaxLoss(self.groups)
             
         if self.cfg.prior_topo_cldice:
-            self.cldice_loss = SoftclDiceLoss()
+            self.cldice_loss = SoftclDiceLoss(iter_=6)
             
         if self.cfg.prior_shape_boundary:
             self.boundary_loss = BoundaryLoss()
@@ -473,12 +473,13 @@ class GeoCoroModule(pl.LightningModule):
             loss_g += loss_ce
 
         if self.cfg.prior_topo_cldice:
-            max_probs, _ = torch.max(probs, dim=1, keepdim=True)
-            conf_mask = (max_probs > 0.8).float()
-            loss_cldice = self.cldice_loss(probs[:, 1:] * conf_mask, y[:, 1:] * conf_mask)
-            loss_g += 0.1 * loss_cldice
-            log_metrics["train/cldice"] = loss_cldice
-            
+            if self.current_epoch > 10:
+                fg_probs = torch.sum(probs[:, 1:], dim=1, keepdim=True)
+                fg_y = torch.sum(y[:, 1:], dim=1, keepdim=True)
+                loss_cldice = self.cldice_loss(fg_probs, fg_y)
+                loss_g += 0.5 * loss_cldice
+                log_metrics["train/cldice"] = loss_cldice
+                    
         if self.cfg.prior_shape_boundary:
             loss_boundary = self.boundary_loss(probs, y)
             loss_g += 1.0 * loss_boundary

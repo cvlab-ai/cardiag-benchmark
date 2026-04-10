@@ -1,12 +1,14 @@
 import numpy as np
 import torch
 import torchvision.transforms.functional as TF
+import cv2
 
-from monai.transforms import MapTransform, RandomizableTransform, Compose, ScaleIntensityd, ConcatItemsd, RandRotated, Rotate90d, Flipd, ToTensord, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
+from monai.transforms import MapTransform, RandomizableTransform, Compose, ScaleIntensityd, ConcatItemsd, RandRotated, RandCoarseDropoutd, Flipd, ToTensord, RandAdjustContrastd, RandGaussianNoised, Rand2DElasticd, RandZoomd
 from ..arcade import ArterySideIndicatord
 from ..vesselness import VesselnessFilterd
 from .cardiag import LoadCARDIAGd
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class RandPhysicsBackgroundMixd(RandomizableTransform, MapTransform):
@@ -25,6 +27,8 @@ class RandPhysicsBackgroundMixd(RandomizableTransform, MapTransform):
     def __call__(self, data):
         d = dict(data)
         self.randomize(None)
+        if not self._do_transform:
+            return d
         img = d[self.keys[0]]
         bg = d[self.keys[1]]
         mask = d[self.keys[2]]
@@ -210,7 +214,6 @@ class RandAnatomicalBranchEraserd(RandomizableTransform, MapTransform):
         return d
 
 
-
 class RandRespiratoryMotionShiftd(RandomizableTransform, MapTransform):
     def __init__(self, keys=["image"], prob=0.5, max_shift_pixels=25):
         MapTransform.__init__(self, keys)
@@ -223,7 +226,6 @@ class RandRespiratoryMotionShiftd(RandomizableTransform, MapTransform):
         super().randomize(None)
         if not self._do_transform:
             return
-        # Randomly pick X and Y shifts (e.g., -25 to +25 pixels)
         self.shift_x = self.R.randint(-self.max_shift, self.max_shift + 1)
         self.shift_y = self.R.randint(-self.max_shift, self.max_shift + 1)
 
@@ -291,6 +293,193 @@ class RandTemporalFlowGradientd(RandomizableTransform, MapTransform):
         d["image"] = blended.numpy() if is_numpy else blended
         return d
 
+
+class RandSmoothWashinDynamicsd(RandomizableTransform, MapTransform):
+    def __init__(self, keys=["image"], prob=0.5, style_key="intermediate_frames", blur_kernel=51, blur_sigma=15.0, allow_missing_keys=False):
+        MapTransform.__init__(self, keys, allow_missing_keys)
+        RandomizableTransform.__init__(self, prob)
+        self.style_key = style_key
+        self.blur_kernel = blur_kernel 
+        self.blur_sigma = blur_sigma
+        self.frame_idx = 0
+
+    def randomize(self, data=None):
+        super().randomize(None)
+        if not self._do_transform:
+            return
+            
+        if data is not None and self.style_key in data:
+            num_frames = data[self.style_key].shape[0]
+            self.frame_idx = self.R.randint(0, num_frames)
+
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(d)
+        
+        if not self._do_transform or "dsa" not in d or "bg" not in d or self.style_key not in d:
+            return d
+
+        peak_img = d["image"]
+        peak_dsa = d["dsa"]
+        bg = d["bg"]
+        washin_frames = d[self.style_key]
+
+        is_numpy = isinstance(peak_img, np.ndarray)
+        peak_dsa_t = torch.as_tensor(peak_dsa)
+        bg_t = torch.as_tensor(bg)
+        washin_frames_t = torch.as_tensor(washin_frames)
+        
+        washin_t = washin_frames_t[self.frame_idx : self.frame_idx + 1]
+        inter_dsa = washin_t - bg_t
+        inter_dsa = torch.clamp(inter_dsa, 0.0, 1.0)
+        
+        eps = 1e-5
+        ratio_map = inter_dsa / (peak_dsa_t + eps)
+        ratio_map = torch.clamp(ratio_map, 0.0, 1.0)
+        smooth_ratio = TF.gaussian_blur(
+            ratio_map, 
+            kernel_size=[self.blur_kernel, self.blur_kernel], 
+            sigma=[self.blur_sigma, self.blur_sigma]
+        )
+
+        modulated_dsa = peak_dsa_t * smooth_ratio
+        new_img = bg_t + modulated_dsa
+        new_img = torch.clamp(new_img, 0.0, 1.0)
+
+        d["image"] = new_img.numpy() if is_numpy else new_img
+        return d
+
+
+class RandIndependentForegroundShiftd(RandomizableTransform, MapTransform):
+    def __init__(self, keys=["image"], prob=0.5, max_shift=6):
+        MapTransform.__init__(self, keys)
+        RandomizableTransform.__init__(self, prob)
+        self.max_shift = max_shift
+        self.shift_x = 0
+        self.shift_y = 0
+
+    def randomize(self, data=None):
+        super().randomize(None)
+        if not self._do_transform:
+            return
+        self.shift_x = self.R.randint(-self.max_shift, self.max_shift + 1)
+        self.shift_y = self.R.randint(-self.max_shift, self.max_shift + 1)
+
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(None)
+        if not self._do_transform or "dsa" not in d or "bg" not in d:
+            return d
+
+        bg = d["bg"]
+        dsa = d["dsa"]
+        mask = d["binary_mask"]
+
+        is_numpy = isinstance(dsa, np.ndarray)
+        dsa_t = torch.from_numpy(dsa) if is_numpy else dsa
+        bg_t = torch.from_numpy(bg) if is_numpy else bg
+        mask_t = torch.from_numpy(mask) if isinstance(mask, np.ndarray) else mask
+
+        shifted_dsa = TF.affine(dsa_t, angle=0.0, translate=[self.shift_x, self.shift_y], scale=1.0, shear=0.0)
+        shifted_mask = TF.affine(mask_t, angle=0.0, translate=[self.shift_x, self.shift_y], scale=1.0, shear=0.0)
+        
+        if "label" in d:
+            label_t = torch.from_numpy(d["label"]) if isinstance(d["label"], np.ndarray) else d["label"]
+            shifted_label = TF.affine(label_t, angle=0.0, translate=[self.shift_x, self.shift_y], scale=1.0, shear=0.0)
+            d["label"] = shifted_label.numpy() if isinstance(d["label"], np.ndarray) else shifted_label
+
+        new_img = bg_t + shifted_dsa
+        new_img = torch.clamp(new_img, 0.0, 1.0)
+        
+        d["image"] = new_img.numpy() if is_numpy else new_img
+        d["binary_mask"] = shifted_mask.numpy() if isinstance(d["binary_mask"], np.ndarray) else shifted_mask
+        return d
+    
+
+class RandLocalVesselContrastd(RandomizableTransform, MapTransform):
+    def __init__(self, keys=["image"], prob=0.5, intensity_drop_range=(0.3, 0.8)):
+        MapTransform.__init__(self, keys)
+        RandomizableTransform.__init__(self, prob)
+        self.intensity_drop_range = intensity_drop_range
+        self.noise_tensor = None
+
+    def randomize(self, data=None):
+        super().randomize(None)
+        if not self._do_transform:
+            return
+        
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(None)
+        if not self._do_transform or "dsa" not in d or "bg" not in d or "binary_mask" not in d:
+            return d
+
+        dsa = d["dsa"]
+        bg = d["bg"]
+        
+        is_numpy = isinstance(dsa, np.ndarray)
+        dsa_t = torch.from_numpy(dsa) if is_numpy else dsa.clone()
+        bg_t = torch.from_numpy(bg) if is_numpy else bg
+        
+        _, h, w = dsa_t.shape
+        small_noise = torch.rand((1, h // 16, w // 16), device=dsa_t.device)
+        drop_factor = self.R.uniform(*self.intensity_drop_range)
+        small_noise = small_noise * (1.0 - drop_factor) + drop_factor
+        
+        smooth_noise = torch.nn.functional.interpolate(
+            small_noise.unsqueeze(0), size=(h, w), mode='bilinear', align_corners=False
+        ).squeeze(0)
+
+        uneven_dsa = dsa_t * smooth_noise
+        new_img = bg_t + uneven_dsa
+        new_img = torch.clamp(new_img, 0.0, 1.0)
+        
+        d["image"] = new_img.numpy() if is_numpy else new_img
+        return d
+    
+
+class RandCrossPatientBackgroundd(RandomizableTransform, MapTransform):
+    def __init__(self, keys=["image"], dataset_root=None, prob=0.5):
+        MapTransform.__init__(self, keys)
+        RandomizableTransform.__init__(self, prob)
+        
+        self.bg_paths = []
+        if dataset_root is not None:
+            root_path = Path(dataset_root)
+            self.bg_paths = list(root_path.glob("*/background.png"))
+            
+            if len(self.bg_paths) == 0:
+                print(f"Warning: RandCrossPatientBackgroundd found 0 backgrounds in {dataset_root}")
+
+        self.random_bg_path = None
+
+    def randomize(self, data=None):
+        super().randomize(None)
+        if not self._do_transform or len(self.bg_paths) == 0:
+            return
+        self.random_bg_path = self.R.choice(self.bg_paths)
+
+    def __call__(self, data):
+        d = dict(data)
+        self.randomize(None)
+        if not self._do_transform or "dsa" not in d or not self.random_bg_path:
+            return d
+        foreign_bg = cv2.imread(str(self.random_bg_path), cv2.IMREAD_GRAYSCALE)
+        if foreign_bg is None:
+            return d
+            
+        foreign_bg_t = torch.from_numpy(foreign_bg).unsqueeze(0).float() / 255.0
+        foreign_bg_t = foreign_bg_t.to(d["image"].device if torch.is_tensor(d["image"]) else 'cpu')
+
+        dsa = d["dsa"]
+        dsa_t = dsa if torch.is_tensor(dsa) else torch.from_numpy(dsa)
+        new_img = foreign_bg_t + dsa_t
+        new_img = torch.clamp(new_img, 0.0, 1.0)
+        
+        d["image"] = new_img.numpy() if isinstance(d["image"], np.ndarray) else new_img
+        return d
+
+
 @dataclass
 class AugmentationConfig:
     use_physmix: bool = False
@@ -299,6 +488,13 @@ class AugmentationConfig:
     use_segmentcut: bool = False
     use_temporalflow: bool = False
     use_respiratory: bool = False
+    use_washdynamics: bool = False
+    use_fgshift: bool = False
+    use_localcontrast: bool = False
+    use_randcoarsedropout: bool = False
+    use_crosspatient: bool = False
+
+    dataset_root_dir: str = ""
 
 
 def get_transforms(stage: str = "train", cfg: AugmentationConfig = AugmentationConfig()):
@@ -313,30 +509,24 @@ def get_transforms(stage: str = "train", cfg: AugmentationConfig = AugmentationC
             RandRotated(keys=["image", "label", "binary_mask"], range_x=0.3, prob=0.5, mode=["bilinear", "nearest", "nearest"]),
             Rand2DElasticd(keys=["image", "label", "binary_mask"], spacing=(40, 40), magnitude_range=(1, 1), prob=0.2, mode=["bilinear", "nearest", "nearest"]),
         ])
-        if cfg.use_physmix:
-            nodes.append(
-                RandPhysicsBackgroundMixd(keys=["image", "bg", "binary_mask"], prob=0.5, alpha_range=(0.4, 0.9))
-            )
-        if cfg.use_fftmix:
-            nodes.append(
-                RandFourierStyleMixd(keys=["image", "bg", "binary_mask"], prob=0.5, beta_range=(0.01, 0.08))
-            )
-        if cfg.use_umaskerase:
-            nodes.append(
-                RandEraseUnannotatedDistalsd(keys=["image"], prob=0.5)
-            )
-        if cfg.use_segmentcut:
-            nodes.append(
-                RandAnatomicalBranchEraserd()
-            )
-        if cfg.use_temporalflow:
-            nodes.append(
-                RandTemporalFlowGradientd()
-            )
-        if cfg.use_respiratory:
-            nodes.append(
-                RandRespiratoryMotionShiftd()
-            )
+
+        for (cond, trf) in [
+            (cfg.use_physmix, RandPhysicsBackgroundMixd(keys=["image", "bg", "binary_mask"], prob=0.5, alpha_range=(0.4, 0.9))),
+            (cfg.use_fftmix, RandFourierStyleMixd(keys=["image", "bg", "binary_mask"], prob=0.5, beta_range=(0.01, 0.08))),
+            (cfg.use_umaskerase,  RandEraseUnannotatedDistalsd(keys=["image"], prob=0.5)),
+            (cfg.use_segmentcut, RandAnatomicalBranchEraserd()),
+            (cfg.use_temporalflow, RandTemporalFlowGradientd()),
+            (cfg.use_respiratory, RandRespiratoryMotionShiftd()),
+            (cfg.use_washdynamics, RandSmoothWashinDynamicsd()),
+            (cfg.use_fgshift, RandIndependentForegroundShiftd()),
+            (cfg.use_localcontrast, RandLocalVesselContrastd()),
+            (cfg.use_randcoarsedropout, RandCoarseDropoutd(keys=["image"], holes=8, spatial_size=(15, 15), prob=0.5)),
+            (cfg.use_crosspatient, RandCrossPatientBackgroundd(keys=["image"], dataset_root=cfg.dataset_root_dir, prob=1.0))
+        ]:
+            if not cond: continue
+            nodes.append(trf)
+
+
         nodes.extend([
             RandAdjustContrastd(keys=["image"], prob=0.5, gamma=(0.7, 1.5)),
             RandGaussianNoised(keys=["image"], prob=0.2),
