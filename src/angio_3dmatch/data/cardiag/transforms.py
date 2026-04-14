@@ -29,13 +29,13 @@ class RandPhysicsBackgroundMixd(RandomizableTransform, MapTransform):
         self.randomize(None)
         if not self._do_transform:
             return d
-        img = d[self.keys[0]]
-        bg = d[self.keys[1]]
-        mask = d[self.keys[2]]
+        img = torch.as_tensor(d[self.keys[0]])
+        bg = torch.as_tensor(d[self.keys[1]])
+        mask = torch.as_tensor(d[self.keys[2]])
 
-        mask_bin = (mask > 0).astype(np.float32)
+        mask_bin = (mask > 0).to(torch.float32)
         new_img = bg * (1.0 - mask_bin) + (img * self.alpha + bg * (1.0 - self.alpha)) * mask_bin
-        d[self.keys[0]] = new_img.astype(np.float32)
+        d[self.keys[0]] = new_img.to(torch.float32)
         
         return d
 
@@ -202,7 +202,7 @@ class RandAnatomicalBranchEraserd(RandomizableTransform, MapTransform):
             if b_idx < label.shape[0]:
                 erase_mask = torch.logical_or(erase_mask, label[b_idx:b_idx+1] > 0)
         
-        erase_mask_f = erase_mask.to(img.dtype)
+        erase_mask_f = erase_mask.to(torch.float)
         d["image"] = img * (1.0 - erase_mask_f) + bg * erase_mask_f
         for b_idx in self.branches_to_drop:
             if b_idx < label.shape[0]:
@@ -493,6 +493,7 @@ class AugmentationConfig:
     use_localcontrast: bool = False
     use_randcoarsedropout: bool = False
     use_crosspatient: bool = False
+    use_physmix_benign: bool = False
 
     dataset_root_dir: str = ""
 
@@ -521,7 +522,8 @@ def get_transforms(stage: str = "train", cfg: AugmentationConfig = AugmentationC
             (cfg.use_fgshift, RandIndependentForegroundShiftd()),
             (cfg.use_localcontrast, RandLocalVesselContrastd()),
             (cfg.use_randcoarsedropout, RandCoarseDropoutd(keys=["image"], holes=8, spatial_size=(15, 15), prob=0.5)),
-            (cfg.use_crosspatient, RandCrossPatientBackgroundd(keys=["image"], dataset_root=cfg.dataset_root_dir, prob=1.0))
+            (cfg.use_crosspatient, RandCrossPatientBackgroundd(keys=["image"], dataset_root=cfg.dataset_root_dir, prob=1.0)),
+            (cfg.use_physmix_benign,  RandPhysicsBackgroundMixd(keys=["image", "bg", "binary_mask"], prob=0.5, alpha_range=(0.7, 1.0)))
         ]:
             if not cond: continue
             nodes.append(trf)

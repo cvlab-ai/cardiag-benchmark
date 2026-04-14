@@ -10,9 +10,11 @@ import segmentation_models_pytorch as smp
 from monai.networks.nets import UNet, SwinUNETR, SegResNet, AttentionUnet, MedNeXt, DynUNet
 from monai.metrics import DiceMetric, HausdorffDistanceMetric
 from monai.losses import DiceLoss, SoftclDiceLoss, FocalLoss, MaskedDiceLoss
-from torchmetrics.classification import MulticlassF1Score 
+from torchmetrics.classification import MulticlassF1Score
+from torchmetrics.wrappers import BootStrapper
 from dataclasses import dataclass
 from typing import Literal
+from torchmetrics.functional.classification import multiclass_stat_scores
 
 from torchvision.models.segmentation import deeplabv3_resnet50, DeepLabV3_ResNet50_Weights
 from torchvision.models.segmentation.deeplabv3 import DeepLabHead
@@ -38,7 +40,22 @@ class GeoCoroConfig:
         "swinunetr", 
         "deeplab", 
         "segformer", 
-        "mednext"
+        "mednext",
+        "deeplabv3plus",
+        "convnext_deeplab",
+        "convnextv2_deeplab",
+        "pspnet",
+        "fpn",
+        "upernet",
+        "xrayvision_unet",
+        "radimagenet_deeplab",
+        "nnunet",
+        "segnext",
+        "convnextv2_hamburger",
+        "umamba", 
+        "segmamba",
+        "replknet",
+        "mask2former"
     ] = "unet"
     
     # --- Input Priors ---
@@ -63,6 +80,7 @@ class GeoCoroConfig:
     use_mixup: bool = False
     use_small_loss_trick: bool = False
     use_uncertainty_masks: bool = False
+    use_smooth_masking: bool = False
     
     # --- Output ---
     use_uncertainty_head: bool = False
@@ -122,6 +140,48 @@ def get_coronary_adjacency_matrix(num_classes=27):
     allow_neighbors(21, 22); allow_neighbors(22, 23); allow_neighbors(23, 24); allow_neighbors(24, 25)
     return adj
 
+def _build_smoothing_matrix(self):
+        matrix = torch.eye(self.num_classes)
+        connections = [
+          (1, 2),
+          (2, 3),
+          (3, 5),
+          (3, 4),
+          (4, 5),
+          (5, 6),
+          (5, 7),
+          (5, 8),
+          (9, 17),
+          (17, 18),
+          (17, 21),
+          (9, 18),
+          (10, 18),
+          (21, 22),
+          (21, 23),
+          (21, 24),
+          (9, 10),
+          (10, 13),
+          (10, 11),
+          (10, 14),
+          (11, 14),
+          (11, 15),
+          (11, 16),
+          (12, 16)
+        ]
+        
+        # Apply the smoothing factor to physical neighbors
+        for node_a, node_b in connections:
+            if node_a < self.num_classes and node_b < self.num_classes:
+                # Undirected graph: smoothing goes both ways
+                matrix[node_a, node_b] = self.neighbor_smoothing
+                matrix[node_b, node_a] = self.neighbor_smoothing
+                
+        # Normalize the rows so probabilities sum to 1.0
+        row_sums = matrix.sum(dim=1, keepdim=True)
+        matrix = matrix / row_sums
+        
+        return matrix
+
 
 class SoftAdjacencyLoss(nn.Module):
     def __init__(self, adj_matrix):
@@ -145,6 +205,19 @@ class BoundaryLoss(nn.Module):
         return F.mse_loss(pred_boundary, target_boundary)
 
 
+class AnatomyAwareSoftCELoss(nn.Module):
+    def __init__(self, num_classes=27, neighbor_smoothing=0.1):
+        super().__init__()
+        self.num_classes = num_classes
+        self.neighbor_smoothing = neighbor_smoothing
+        self.register_buffer("smooth_matrix", _build_smoothing_matrix(self))
+
+    def forward(self, logits, targets_idx, reduction='mean'):
+        soft_targets = self.smooth_matrix[targets_idx]
+        soft_targets = soft_targets.permute(0, 3, 1, 2)
+        return F.cross_entropy(logits, soft_targets, reduction=reduction)
+
+
 class GeoCoroModule(pl.LightningModule):
     def __init__(self, lr_g=1e-4, cfg=GeoCoroConfig()):
         super().__init__()
@@ -166,7 +239,8 @@ class GeoCoroModule(pl.LightningModule):
         self.dice_loss = DiceLoss(softmax=True, batch=True, include_background=False)
         self.dice_masked_loss = MaskedDiceLoss(softmax=True, batch=True, include_background=False)
         self.focal_loss = FocalLoss(include_background=False, use_softmax=True)
-        
+        if self.cfg.use_smooth_masking:
+            self.anatomy_ce = AnatomyAwareSoftCELoss()
         if self.cfg.prior_hierarchical_bgs:
             self.groups = [
                 [0, 1, 2, 3, 4, 5, 6, 7, 8], 
@@ -187,6 +261,7 @@ class GeoCoroModule(pl.LightningModule):
         self.val_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
         self.test_f1 = MulticlassF1Score(num_classes=self.num_classes, average='weighted', ignore_index=0)
         self.test_f1_perclass = MulticlassF1Score(num_classes=self.num_classes, average=None)
+        self.raw_test_stats = []
 
     def _calculate_in_channels(self):
         c = 1
@@ -354,6 +429,76 @@ class GeoCoroModule(pl.LightningModule):
                 deep_supr_num=1,
                 res_block=False
             )
+       
+        elif self.cfg.model_name == "segnext":
+            from mmseg.models import build_segmentor
+            from mmengine.config import Config
+            cfg = Config.fromfile('configs/segnext.py')
+            cfg.model.decode_head.num_classes = out_ch
+            model = build_segmentor(cfg.model)
+            
+            if self.in_channels != 3:
+                target_block = model.backbone.patch_embed1 # StemConv
+                
+                # 'proj' to u Ciebie Sequential [Conv2d, BN, itp.]
+                proj_module = target_block.proj
+                
+                # Wyciągamy stary Conv2d (zazwyczaj siedzi na indeksie 0)
+                if isinstance(proj_module, nn.Sequential):
+                    old_conv = proj_module[0]
+                else:
+                    old_conv = proj_module
+
+                # Tworzymy nowy Conv2d z Twoimi kanałami
+                new_conv = nn.Conv2d(
+                    in_channels=self.in_channels,
+                    out_channels=old_conv.out_channels,
+                    kernel_size=old_conv.kernel_size,
+                    stride=old_conv.stride,
+                    padding=old_conv.padding,
+                    bias=(old_conv.bias is not None)
+                )
+
+                # Wkładamy go z powrotem
+                if isinstance(proj_module, nn.Sequential):
+                    proj_module[0] = new_conv
+                else:
+                    target_block.proj = new_conv
+            
+            return model
+        elif self.cfg.model_name == "convnextv2_hamburger":
+            from mmseg.models import build_segmentor
+            # Build a custom dict for mmseg
+            model_cfg = dict(
+                type='EncoderDecoder',
+                backbone=dict(
+                    type='mmpretrain.ConvNeXt',
+                    arch='base',
+                    out_indices=[0, 1, 2, 3],
+                    drop_path_rate=0.4,
+                    layer_scale_init_value=0.,
+                    use_grn=True, 
+                    gap_before_final_norm=False  # <--- THIS STOPS THE POOLING
+                ),
+                decode_head=dict(
+                    type='LightHamHead',
+                    in_channels=[256, 512, 1024],
+                    in_index=[1, 2, 3],
+                    channels=512,
+                    ham_channels=512,
+                    dropout_ratio=0.1,
+                    num_classes=out_ch,
+                    align_corners=False,
+                    ham_kwargs=dict(MD_S=1, MD_R=16, train_steps=6, eval_steps=7, inv_t=100, rand_init=True)
+                ),
+                train_cfg=dict(),
+                test_cfg=dict(mode='whole')
+            )
+            model = build_segmentor(model_cfg)
+            
+            if self.in_channels != 3:
+                model.backbone.downsample_layers[0][0] = nn.Conv2d(self.in_channels, 128, kernel_size=4, stride=4)
+            return model
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 
@@ -407,22 +552,25 @@ class GeoCoroModule(pl.LightningModule):
     def forward(self, x, use_ema=False):
         model = self.ema_generator if use_ema and self.cfg.use_ema else self.generator
         out = model(x)
+        
         if hasattr(out, "logits"):
             logits = out.logits
-            if logits.shape[-2:] != x.shape[-2:]:
-                logits = F.interpolate(
-                    logits, 
-                    size=x.shape[-2:], 
-                    mode="bilinear", 
-                    align_corners=False
-                )
-            return logits
-        if isinstance(out, dict):
-            return out['out']
-        if isinstance(out, (list, tuple)):
-            return out[0]
+        elif isinstance(out, dict):
+            logits = out['out']
+        elif isinstance(out, (list, tuple)):
+            logits = out[0]
+        else:
+            logits = out
             
-        return out
+        if logits.shape[-2:] != x.shape[-2:]:
+            logits = F.interpolate(
+                logits, 
+                size=x.shape[-2:], 
+                mode="bilinear", 
+                align_corners=False
+            )
+            
+        return logits
 
     def training_step(self, batch, batch_idx):
         x, y = self._prepare_input(batch)
@@ -448,7 +596,11 @@ class GeoCoroModule(pl.LightningModule):
 
         probs = F.softmax(logits, dim=1) 
         
-        loss_ce = F.cross_entropy(logits, y_indices)
+        if self.cfg.use_smooth_masking:
+            loss_ce = self.anatomy_ce(logits, y_indices)
+        else:
+            loss_ce = F.cross_entropy(logits, y_indices)
+        
         if self.cfg.use_uncertainty_masks:
             loss_dice = self.dice_masked_loss(logits, y, batch["uncertainty"])
         else:
@@ -566,6 +718,21 @@ class GeoCoroModule(pl.LightningModule):
             logits = logits[:, :self.num_classes, :, :]
         preds = F.softmax(logits, dim=1)
         pred_indices = torch.argmax(preds, dim=1)
+        
+        # ---------------------------------------------------------
+        for i in range(x.size(0)):
+            sample_pred = pred_indices[i:i+1]
+            sample_y = y_indices[i:i+1]
+
+            # Returns shape [27, 5] -> [tp, fp, tn, fn, support]
+            stats = multiclass_stat_scores(
+                sample_pred, sample_y, num_classes=self.num_classes, average=None
+            )
+            
+            # Extract just TP (0), FP (1), and FN (3)
+            # Move to CPU to prevent DDP out-of-memory or sync crashes
+            tp_fp_fn = stats[:, [0, 1, 3]].cpu() 
+            self.raw_test_stats.append(tp_fp_fn)
 
         self.test_f1.update(pred_indices, y_indices)
         self.test_f1_perclass.update(pred_indices, y_indices)
@@ -590,23 +757,74 @@ class GeoCoroModule(pl.LightningModule):
         self.log("test/hd95", torch.nanmean(hd95_score), on_epoch=True)
 
     def on_test_epoch_end(self):
+        if len(self.raw_test_stats) > 0:
+            all_stats = torch.stack(self.raw_test_stats, dim=0).float()
+            
+            sum_stats = all_stats.sum(dim=0) # [27, 3]
+            tp, fp, fn = sum_stats[:, 0], sum_stats[:, 1], sum_stats[:, 2]
+            
+            global_f1_per_class = 2 * tp / (2 * tp + fp + fn + 1e-7)
+            
+            fg_f1 = global_f1_per_class[1:]
+            valid_mask = (tp[1:] + fn[1:]) > 0
+            exact_fg_mean = fg_f1[valid_mask].mean().item()
+            
+            n_samples = all_stats.shape[0]
+            n_bootstraps = 1000
+            boot_fg_means = []
+            boot_class_f1s = []
+            save_dir = "stats"
+            import uuid
+            import os
+            filename = f"{save_dir}/{uuid.uuid4()}_stats.pt"
+            os.makedirs(save_dir, exist_ok=True)
+            print(f"saving as {filename}")
+            torch.save(all_stats, filename)
+            for _ in range(n_bootstraps):
+                indices = torch.randint(0, n_samples, (n_samples,))
+                boot_sample = all_stats[indices]
+                
+                b_sum = boot_sample.sum(dim=0)
+                b_tp, b_fp, b_fn = b_sum[:, 0], b_sum[:, 1], b_sum[:, 2]
+                
+                b_f1 = 2 * b_tp / (2 * b_tp + b_fp + b_fn + 1e-7)
+                boot_class_f1s.append(b_f1)
+                
+                b_fg_f1 = b_f1[1:]
+                b_valid = (b_tp[1:] + b_fn[1:]) > 0
+                boot_fg_means.append(b_fg_f1[b_valid].mean().item())
+                
+            boot_fg_tensor = torch.tensor(boot_fg_means)
+            fg_std = boot_fg_tensor.std().item()
+            ci95_fg = 1.96 * fg_std
+            
+            self.log("test/f1_fg_mean_stat", exact_fg_mean)
+            self.log("test/f1_fg_mean_ci", ci95_fg)
+            print(f"Total FG Mean F1 : {exact_fg_mean:.4f} ± {ci95_fg:.4f}")
+            print("-" * 55)
+            
+            # Per-class CIs
+            boot_class_tensor = torch.stack(boot_class_f1s, dim=0) # [1000, 27]
+            for i in range(1, self.num_classes):
+                c_mean = global_f1_per_class[i].item()
+                c_std = boot_class_tensor[:, i].std().item()
+                c_ci95 = 1.96 * c_std
+                
+                self.log(f"test/per_class_f1/cls_{i}_mean", c_mean)
+                self.log(f"test/per_class_f1/cls_{i}_ci95", c_ci95)
+                
+                if (tp[i] + fn[i]) > 0:
+                    print(f"Class {i:02d} F1       : {c_mean:.4f} ± {c_ci95:.4f}")
+
+        print("="*55 + "\n")
+
         per_class_scores = self.test_f1_perclass.compute()
-        fg_scores = per_class_scores[1:]
-
-        valid_fg_scores = fg_scores[~torch.isnan(fg_scores)]
-        if valid_fg_scores.numel() > 0:
-            self.log("test/f1_fg_mean", valid_fg_scores.mean())
-
-        for i, score in enumerate(per_class_scores):
-            self.log(f"test/per_class_f1/cls_{i}", score)
-
         if hasattr(self, 'ANATOMY_GROUPS'):
             for group_name, channels in ANATOMY_GROUPS.items():
                 valid_scores = [per_class_scores[c] for c in channels if c < len(per_class_scores) and not torch.isnan(per_class_scores[c])]
                 if valid_scores:
                     group_f1 = torch.stack(valid_scores).mean()
                     self.log(f"test/grouped_f1/{group_name}", group_f1)
-
         self.test_f1.reset()
         self.test_f1_perclass.reset()
 
