@@ -37,8 +37,8 @@ class GeoCoroConfig:
         "unet", 
         "attention_unet", 
         "segresnet", 
-        "swinunetr", 
         "deeplab", 
+        "swinunetr", 
         "segformer", 
         "mednext",
         "deeplabv3plus",
@@ -47,15 +47,16 @@ class GeoCoroConfig:
         "pspnet",
         "fpn",
         "upernet",
+        "convnext_upernet",
+        "convnext_fpn",
         "xrayvision_unet",
         "radimagenet_deeplab",
         "nnunet",
+        "mask2former",
+        "replknet_deeplab",
         "segnext",
         "convnextv2_hamburger",
-        "umamba", 
-        "segmamba",
-        "replknet",
-        "mask2former"
+        "replknet_hamburger"
     ] = "unet"
     
     # --- Input Priors ---
@@ -336,7 +337,7 @@ class GeoCoroModule(pl.LightningModule):
             )
         elif self.cfg.model_name == "convnextv2_deeplab":
             return smp.DeepLabV3Plus(
-                encoder_name="tu-convnext_base", 
+                encoder_name="tu-convnextv2_base", 
                 encoder_weights="imagenet",
                 in_channels=self.in_channels,
                 classes=out_ch,
@@ -363,6 +364,22 @@ class GeoCoroModule(pl.LightningModule):
                 num_channels=self.in_channels
             )
             return UperNetForSemanticSegmentation(config)
+        elif self.cfg.model_name == "convnext_upernet":
+            from transformers import UperNetForSemanticSegmentation, UperNetConfig
+            config = UperNetConfig(
+                backbone="tu-convnext_base",
+                num_labels=out_ch,
+                num_channels=self.in_channels
+            )
+            return UperNetForSemanticSegmentation(config)
+        elif self.cfg.model_name == "convnext_fpn":
+            from transformers import UperNetForSemanticSegmentation, UperNetConfig
+            return smp.FPN(
+                encoder_name="tu-convnext_base",
+                encoder_weights="imagenet",
+                in_channels=self.in_channels,
+                classes=out_ch,
+            )
         elif self.cfg.model_name == "xrayvision_unet":
             import torchxrayvision as xrv
             model = smp.Unet(
@@ -429,7 +446,84 @@ class GeoCoroModule(pl.LightningModule):
                 deep_supr_num=1,
                 res_block=False
             )
-       
+        
+        elif self.cfg.model_name == "mask2former":
+            from transformers import Mask2FormerForUniversalSegmentation, Mask2FormerConfig
+            
+            class Mask2FormerWrapper(nn.Module):
+                def __init__(self, in_channels, out_classes):
+                    super().__init__()
+                    # We use the Swin-base config
+                    self.config = Mask2FormerConfig(
+                        backbone_config={
+                            "model_type": "swin", 
+                            "embed_dim": 96, 
+                            "depths": [2, 2, 6, 2], 
+                            "num_heads": [3, 6, 12, 24],
+                            "out_indices": [1, 2, 3],
+                        },
+                        num_queries=100,
+                        num_labels=out_classes,
+                    )
+                    self.model = Mask2FormerForUniversalSegmentation(self.config)
+                    
+                    if in_channels != 3:
+                        # Patching Swin Embeddings
+                        old_conv = self.model.model.pixel_level_module.encoder.embeddings.patch_embeddings.projection
+                        self.model.model.pixel_level_module.encoder.embeddings.patch_embeddings.projection = nn.Conv2d(
+                            in_channels, old_conv.out_channels, 
+                            kernel_size=old_conv.kernel_size, stride=old_conv.stride, 
+                            padding=old_conv.padding, bias=True
+                        )
+                        
+                def forward(self, x):
+                    if hasattr(x, "as_tensor"):
+                        x = x.as_tensor()
+                    else:
+                        x = x.contiguous()
+
+                    outputs = self.model(x)
+                    class_queries = outputs.class_queries_logits[:, :, :-1] # [B, Q, C]
+                    masks_queries = outputs.masks_queries_logits           # [B, Q, H, W]
+                    class_probs = F.softmax(class_queries, dim=-1)
+                    
+                    semantic_logits = torch.einsum("bqc,bqhw->bchw", class_probs, masks_queries)
+                    if semantic_logits.shape[-2:] != x.shape[-2:]:
+                        semantic_logits = F.interpolate(
+                            semantic_logits, size=x.shape[-2:], mode="bilinear", align_corners=False
+                        )
+                        
+                    return semantic_logits
+            return Mask2FormerWrapper(self.in_channels, out_ch)
+
+        elif self.cfg.model_name == "replknet_deeplab":
+            from .unireplknet import unireplknet_b, LayerNorm
+
+            class RepLKNetDeepLab(nn.Module):
+                def __init__(self, in_channels, out_classes):
+                    super().__init__()
+                    self.encoder = unireplknet_b(
+                        in_chans=in_channels,
+                        num_classes=1000, 
+                        init_cfg=None 
+                    )
+                    
+                    self.encoder.output_mode = 'features'
+                    dims = (128, 256, 512, 1024)
+                    for i_layer in range(4):
+                        layer = LayerNorm(dims[i_layer], eps=1e-6, data_format="channels_first")
+                        self.encoder.add_module(f'norm{i_layer}', layer)
+                    
+                    self.classifier = DeepLabHead(1024, out_classes)
+                    
+                def forward(self, x):
+                    input_shape = x.shape[-2:]
+                    features = self.encoder(x)
+                    x = self.classifier(features[-1])
+                    return F.interpolate(x, size=input_shape, mode='bilinear', align_corners=False)
+                    
+            return RepLKNetDeepLab(self.in_channels, out_ch)
+
         elif self.cfg.model_name == "segnext":
             from mmseg.models import build_segmentor
             from mmengine.config import Config
@@ -438,18 +532,14 @@ class GeoCoroModule(pl.LightningModule):
             model = build_segmentor(cfg.model)
             
             if self.in_channels != 3:
-                target_block = model.backbone.patch_embed1 # StemConv
-                
-                # 'proj' to u Ciebie Sequential [Conv2d, BN, itp.]
+                target_block = model.backbone.patch_embed1
                 proj_module = target_block.proj
                 
-                # Wyciągamy stary Conv2d (zazwyczaj siedzi na indeksie 0)
                 if isinstance(proj_module, nn.Sequential):
                     old_conv = proj_module[0]
                 else:
                     old_conv = proj_module
 
-                # Tworzymy nowy Conv2d z Twoimi kanałami
                 new_conv = nn.Conv2d(
                     in_channels=self.in_channels,
                     out_channels=old_conv.out_channels,
@@ -459,7 +549,6 @@ class GeoCoroModule(pl.LightningModule):
                     bias=(old_conv.bias is not None)
                 )
 
-                # Wkładamy go z powrotem
                 if isinstance(proj_module, nn.Sequential):
                     proj_module[0] = new_conv
                 else:
@@ -478,7 +567,7 @@ class GeoCoroModule(pl.LightningModule):
                     drop_path_rate=0.4,
                     layer_scale_init_value=0.,
                     use_grn=True, 
-                    gap_before_final_norm=False  # <--- THIS STOPS THE POOLING
+                    gap_before_final_norm=False
                 ),
                 decode_head=dict(
                     type='LightHamHead',
@@ -499,6 +588,44 @@ class GeoCoroModule(pl.LightningModule):
             if self.in_channels != 3:
                 model.backbone.downsample_layers[0][0] = nn.Conv2d(self.in_channels, 128, kernel_size=4, stride=4)
             return model
+        
+        elif self.cfg.model_name == "replknet_hamburger":
+            from unireplknet import unireplknet_b, LayerNorm
+            from mmengine.registry import MODELS
+
+            class RepLKNetHamburger(nn.Module):
+                def __init__(self, in_channels, out_classes):
+                    super().__init__()
+                    self.encoder = unireplknet_b(
+                        in_chans=in_channels,
+                        num_classes=1000, 
+                        init_cfg=None 
+                    )
+                    self.encoder.output_mode = 'features'
+                    dims = (128, 256, 512, 1024)
+                    for i_layer in range(4):
+                        layer = LayerNorm(dims[i_layer], eps=1e-6, data_format="channels_first")
+                        self.encoder.add_module(f'norm{i_layer}', layer)
+                    head_cfg = dict(
+                        type='LightHamHead',
+                        in_channels=[256, 512, 1024], # UniRepLKNet-B last 3 stages
+                        in_index=[1, 2, 3],
+                        channels=512,
+                        ham_channels=512,
+                        dropout_ratio=0.1,
+                        num_classes=out_classes,
+                        align_corners=False,
+                        ham_kwargs=dict(MD_S=1, MD_R=16, train_steps=6, eval_steps=7, inv_t=100, rand_init=True)
+                    )
+                    self.decoder = MODELS.build(head_cfg)
+                    
+                def forward(self, x):
+                    input_shape = x.shape[-2:]
+                    features = self.encoder(x)
+                    x = self.decoder(features)
+                    return F.interpolate(x, size=input_shape, mode='bilinear', align_corners=False)
+                    
+            return RepLKNetHamburger(self.in_channels, out_ch)
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 

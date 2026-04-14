@@ -9,7 +9,6 @@ from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 def trainer_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--max_epochs', type=int, default=50, help='Number of training epochs')
-    parser.add_argument('--save_every_n_epochs', type=int, default=20, help='Saving frequency')
     args, _ = parser.parse_known_args()
     return args
 
@@ -34,9 +33,11 @@ def train(task_name, model, dm, args, use_early_stopping=True):
 
     checkpoint_callback = ModelCheckpoint(
         dirpath='checkpoints',
-        filename=task_name + '-epoch-{epoch:02d}',
-        save_top_k=-1,
-        every_n_epochs=args.save_every_n_epochs,
+        filename=task_name + '-best',
+        monitor="val/f1_fg_mean",
+        mode="max",
+        save_top_k=1,
+        enable_version_counter=False,
     )
     callbacks = [checkpoint_callback, early_stop_callback] if use_early_stopping else [checkpoint_callback]
 
