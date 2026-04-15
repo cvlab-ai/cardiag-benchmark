@@ -25,6 +25,7 @@ dependencies = [
     "transformers>=5.5.0",
     "setuptools==69.5.1",
     "thop>=0.1.1.post2209072238",
+    "seaborn>=0.13.2",
 ]
 
 [tool.uv.extra-build-dependencies]
