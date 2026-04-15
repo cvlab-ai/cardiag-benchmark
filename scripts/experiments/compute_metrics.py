@@ -10,17 +10,30 @@ from scipy.ndimage import distance_transform_edt
 from skimage.morphology import skeletonize
 from monai.utils.enums import TraceKeys
 
+from thop import profile
+
 from angio_3dmatch.model.modular_lightning import GeoCoroModule, GeoCoroConfig
 from angio_3dmatch.data.cardiag.lightning import CARDIAGDataModule
 from monai.metrics import DiceMetric, HausdorffDistanceMetric
 from torchmetrics.functional.classification import multiclass_stat_scores
+from torchmetrics.functional.classification import binary_auroc
 
-# Suppress the specific MONAI empty prediction warning to keep the console clean
 warnings.filterwarnings(
     "ignore", 
-    message="the prediction of class.*is all 0", 
+    message="the ground truth of class .* is all 0", 
     category=UserWarning
 )
+warnings.filterwarnings(
+    "ignore", 
+    message="the prediction class .* is all 0", 
+    category=UserWarning
+)
+
+IMPORTANCE_GROUPS = {
+    "f1_critical": [9, 10, 1, 17],
+    "f1_high": [11, 2, 13, 18, 21, 22, 3],
+    "f1_low": [4, 5, 6, 7, 8, 12, 14, 15, 16, 19, 20, 23, 24, 25]
+}
 
 def compute_95_ci(data, n_bootstraps=1000):
     data = np.array(data)
@@ -36,19 +49,34 @@ def compute_95_ci(data, n_bootstraps=1000):
 def compute_diameter_error(pred_mask, gt_mask):
     pred_b, gt_b = pred_mask > 0.5, gt_mask > 0.5
     if not np.any(gt_b): return np.nan
-    
     skeleton = skeletonize(gt_b)
     if not np.any(skeleton): return np.nan
-
     gt_radius_map = distance_transform_edt(gt_b)
     pred_radius_map = distance_transform_edt(pred_b)
-
     gt_diameters = 2 * gt_radius_map[skeleton]
     pred_diameters = 2 * pred_radius_map[skeleton]
-
     return np.mean(np.abs(gt_diameters - pred_diameters))
 
-def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="cuda"):
+def compute_cldice(pred_mask, gt_mask):
+    pred_b, gt_b = pred_mask > 0.5, gt_mask > 0.5
+    if not np.any(gt_b) or not np.any(pred_b): 
+        return np.nan
+    skel_pred = skeletonize(pred_b)
+    skel_gt = skeletonize(gt_b)
+    t_prec = np.sum(skel_pred & gt_b) / (np.sum(skel_pred) + 1e-8)
+    t_sens = np.sum(skel_gt & pred_b) / (np.sum(skel_gt) + 1e-8)
+
+    if t_prec + t_sens == 0: 
+        return 0.0
+
+    return 2 * (t_prec * t_sens) / (t_prec + t_sens)
+
+def enable_dropout(model):
+    for m in model.modules():
+        if m.__class__.__name__.startswith('Dropout'):
+            m.train()
+
+def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="cuda", mc_passes=5):
     dm.setup(stage="test")
     dl_test = dm.test_dataloader()
     
@@ -58,23 +86,31 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
     all_aggregate_results = []
 
     for task_name, ckpt_path in checkpoints:
-        print(f"\n--- Evaluating: {task_name} | {ckpt_path} ---")
-        model = model_class.load_from_checkpoint(ckpt_path).to(device)
+        model = model_class.load_from_checkpoint(ckpt_path, map_location="cpu")
+        model.to(device)
         model.eval()
 
-        if torch.cuda.device_count() > 1:
-            model = torch.nn.DataParallel(model)
-
         sample_results = []
+        flops_calculated = False
+        
+        gflops = np.nan
+        params_M = np.nan
 
         with torch.no_grad():
             for batch in tqdm(dl_test, desc="Testing Samples"):
                 batch = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
                 dir_paths = batch["dir_path"] 
-
-                base_model = model.module if isinstance(model, torch.nn.DataParallel) else model
+                base_model = model
                 x, y = base_model._prepare_input(batch)
 
+                if profile is not None and not flops_calculated:
+                    macs, params = profile(base_model, inputs=(x,), verbose=False)
+                    gflops = (macs * 2) / 1e9
+                    params_M = params / 1e6
+                    print(f"\nModel Complexity -> Params: {params_M:.2f}M | GFLOPs: {gflops:.2f}\n")
+                    flops_calculated = True
+
+                model.eval()
                 logits = model(x)
                 if isinstance(logits, tuple): logits = logits[0]
                 
@@ -86,6 +122,17 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                 
                 dice_batch = dice_metric(y_pred=preds_onehot, y=y) 
                 hd95_batch = hd95_metric(y_pred=preds_onehot, y=y) 
+
+                enable_dropout(model)
+                mc_preds_list = []
+                for _ in range(mc_passes):
+                    mc_logits = model(x)
+                    if isinstance(mc_logits, tuple): mc_logits = mc_logits[0]
+                    mc_preds_list.append(F.softmax(mc_logits, dim=1))
+                mean_mc_preds = torch.stack(mc_preds_list, dim=0).mean(dim=0)                
+                uncertainty_map = -torch.sum(mean_mc_preds * torch.log(mean_mc_preds + 1e-8), dim=1)
+                error_map = (pred_indices != y_indices).long()
+
                 
                 for i in range(x.size(0)):
                     sample_id = Path(dir_paths[i]).name
@@ -96,30 +143,31 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                     fg_mean_dice = np.nanmean(sample_dice) 
                     fg_mean_hd95 = np.nanmean(sample_hd95)
 
-                    # --- F1 Score (Zero-Division Fix) ---
+                    s_err = error_map[i].flatten()
+                    s_uq = uncertainty_map[i].flatten()
+                    
+                    # AUROC is only defined if we have both classes (errors and non-errors)
+                    if torch.sum(s_err) > 0 and torch.sum(1 - s_err) > 0:
+                        auc_uq = binary_auroc(s_uq, s_err).item()
+                    else:
+                        auc_uq = np.nan
+
                     stats = multiclass_stat_scores(
                         pred_indices[i:i+1], 
                         y_indices[i:i+1], 
                         num_classes=num_classes, 
                         average=None
                     )
-                    
-                    tp = stats[:, 0].float()
-                    fp = stats[:, 1].float()
-                    fn = stats[:, 3].float()
-                    
+                    tp, fp, fn = stats[:, 0].float(), stats[:, 1].float(), stats[:, 3].float()
                     denominator = (2 * tp) + fp + fn
                     
-                    # If TP, FP, and FN are all 0, the class is absent. Set to NaN
                     sample_f1_all_classes = torch.where(
                         denominator > 0, 
                         (2 * tp) / denominator, 
                         torch.tensor(float('nan'), device=device)
                     ).cpu().numpy()
                     
-                    sample_f1_fg = sample_f1_all_classes[1:]
-                    fg_mean_f1 = np.nanmean(sample_f1_fg)
-                    # ------------------------------------
+                    fg_mean_f1 = np.nanmean(sample_f1_all_classes[1:])
 
                     sample_pred_np = preds_onehot[i].cpu().numpy() 
                     sample_gt_np = y[i].cpu().numpy()              
@@ -128,6 +176,14 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                     fg_gt_mask = np.sum(sample_gt_np[1:], axis=0) > 0
                     
                     dia_error = compute_diameter_error(fg_pred_mask, fg_gt_mask)
+                    cldice_score = compute_cldice(fg_pred_mask, fg_gt_mask)
+
+
+                    importance_metrics = {}
+                    for group_name, indices in IMPORTANCE_GROUPS.items():
+                        group_f1s = [sample_f1_all_classes[idx] for idx in indices]
+                        importance_metrics[group_name] = np.nanmean(group_f1s)
+
 
                     row = {
                         "task": task_name,
@@ -136,10 +192,14 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                         "fg_mean_f1": fg_mean_f1,
                         "fg_mean_dice": fg_mean_dice,
                         "fg_mean_hd95": fg_mean_hd95,
-                        "diameter_error": dia_error
+                        "diameter_error": dia_error,
+                        "cldice": cldice_score,
+                        "auc_uq": auc_uq,
+                        "gflops": gflops,
+                        "params_M": params_M,
+                        **importance_metrics
                     }
                     
-                    # Save per-class metrics
                     for cls_idx in range(1, num_classes):
                         row[f"class_{cls_idx}_f1"] = sample_f1_all_classes[cls_idx]
                         row[f"class_{cls_idx}_dice"] = sample_dice[cls_idx - 1]
@@ -155,8 +215,17 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
         df_task.to_csv(task_csv_name, index=False)
         print(f"Saved sample metrics to {task_csv_name}")
 
-        agg_row = {"task": task_name}
-        for metric in ["fg_mean_f1", "fg_mean_dice", "fg_mean_hd95", "diameter_error"]:
+        # Add static complexity metrics to the aggregate row
+        agg_row = {
+            "task": task_name,
+            "gflops": gflops,
+            "params_M": params_M
+        }
+        target_metrics = [
+            "fg_mean_f1", "f1_critical", "f1_high", "f1_low", "class_26_f1",
+            "fg_mean_dice", "fg_mean_hd95", "diameter_error", "cldice", "auc_uq"
+        ]
+        for metric in target_metrics:
             mean_val, ci_val = compute_95_ci(df_task[metric].dropna())
             agg_row[f"{metric}_mean"] = mean_val
             agg_row[f"{metric}_ci95"] = ci_val
@@ -166,13 +235,28 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
     df_agg = pd.DataFrame(all_aggregate_results)
     df_agg.to_csv("master_aggregate_results.csv", index=False)
     print("\nSaved master aggregate metrics to master_aggregate_results.csv")
-    print(df_agg[["task", "fg_mean_f1_mean", "fg_mean_dice_mean", "fg_mean_hd95_mean"]].to_string(index=False))
+    print(df_agg[["task", "gflops", "params_M", "fg_mean_dice_mean", "cldice_mean"]].to_string(index=False))
 
 if __name__ == "__main__":
     torch.serialization.add_safe_globals([TraceKeys, GeoCoroConfig])
 
-    CHECKPOINTS = [
-        ("+respiratory", "best.ckpt")
-    ]
-    dm = CARDIAGDataModule("data/stratified/clean", batch_size=32)
-    evaluate_checkpoints(CHECKPOINTS, dm, model_class=GeoCoroModule)
+    ckpt_dir = Path("checkpoints")
+    
+    CHECKPOINTS = []
+    if ckpt_dir.exists():
+        for ckpt_path in ckpt_dir.rglob("*.ckpt"):
+            task_name = ckpt_path.parent.name if ckpt_path.parent.name != "checkpoints" else ckpt_path.stem
+            CHECKPOINTS.append((task_name, str(ckpt_path)))
+    else:
+        CHECKPOINTS = []
+
+
+    print(f"Found {len(CHECKPOINTS)} checkpoints to evaluate:")
+    for task, path in CHECKPOINTS:
+        print(f" - Task: {task} | Path: {path}")
+
+    if CHECKPOINTS:
+        dm = CARDIAGDataModule("data/stratified/clean", batch_size=32)
+        evaluate_checkpoints(CHECKPOINTS, dm, model_class=GeoCoroModule, mc_passes=5)
+    else:
+        print("No checkpoints found. Evaluation aborted.")
