@@ -288,7 +288,7 @@ class GeoCoroModule(pl.LightningModule):
             )
         elif self.cfg.model_name == "segresnet":
             return SegResNet(
-                spatial_dims=2, in_channels=self.in_channels, out_classes=out_ch
+                spatial_dims=2, in_channels=self.in_channels, out_channels=out_ch
             )
         elif self.cfg.model_name == "deeplab":
             weights = DeepLabV3_ResNet50_Weights.DEFAULT
@@ -360,6 +360,10 @@ class GeoCoroModule(pl.LightningModule):
             from transformers import UperNetForSemanticSegmentation, UperNetConfig
             config = UperNetConfig(
                 backbone="resnet50",
+                backbone_kwargs={
+                    "out_indices": (0, 1, 2, 3),
+                    "num_channels": self.in_channels
+                },
                 num_labels=out_ch,
                 num_channels=self.in_channels
             )
@@ -368,6 +372,10 @@ class GeoCoroModule(pl.LightningModule):
             from transformers import UperNetForSemanticSegmentation, UperNetConfig
             config = UperNetConfig(
                 backbone="tu-convnext_base",
+                backbone_kwargs={
+                    "out_indices": (0, 1, 2, 3),
+                    "num_channels": self.in_channels
+                },
                 num_labels=out_ch,
                 num_channels=self.in_channels
             )
