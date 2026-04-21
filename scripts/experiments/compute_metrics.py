@@ -13,6 +13,7 @@ from monai.utils.enums import TraceKeys
 from thop import profile
 
 from angio_3dmatch.model.modular_lightning import GeoCoroModule, GeoCoroConfig
+from angio_3dmatch.model.ensemble import GeoCoroEnsemble
 from angio_3dmatch.data.cardiag.lightning import CARDIAGDataModule
 from monai.metrics import DiceMetric, HausdorffDistanceMetric
 from torchmetrics.functional.classification import multiclass_stat_scores
@@ -76,7 +77,7 @@ def enable_dropout(model):
         if m.__class__.__name__.startswith('Dropout'):
             m.train()
 
-def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="cuda", mc_passes=5):
+def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="cuda", mc_passes=5, ensemble_voting_mode="soft_voting"):
     dm.setup(stage="test")
     dl_test = dm.test_dataloader()
     
@@ -86,8 +87,13 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
     all_aggregate_results = []
 
     for task_name, ckpt_path in checkpoints:
-        model = model_class.load_from_checkpoint(ckpt_path, map_location="cpu")
-        model.to(device)
+        is_ensemble = isinstance(ckpt_path, (list, tuple))
+
+        if is_ensemble:
+          model = GeoCoroEnsemble(ckpt_path, model_class, device=device)
+        else:
+            model = model_class.load_from_checkpoint(ckpt_path, map_location="cpu")
+            model.to(device)
         model.eval()
 
         sample_results = []
@@ -111,10 +117,13 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                     flops_calculated = True
 
                 model.eval()
-                logits = model(x)
-                if isinstance(logits, tuple): logits = logits[0]
-                
-                preds = F.softmax(logits, dim=1)
+                if is_ensemble:
+                    preds = model(x, mode=ensemble_voting_mode)
+                else:
+                    logits = model(x)
+                    if isinstance(logits, tuple): logits = logits[0]
+                    
+                    preds = F.softmax(logits, dim=1)
                 pred_indices = torch.argmax(preds, dim=1)
                 y_indices = torch.argmax(y, dim=1)
                 
