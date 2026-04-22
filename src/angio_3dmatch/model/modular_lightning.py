@@ -21,6 +21,8 @@ from torchvision.models.segmentation.deeplabv3 import DeepLabHead
 from torchvision.models.segmentation.fcn import FCNHead
 from transformers import SegformerForSemanticSegmentation, SegformerConfig
 
+from angio_3dmatch.model.mamba.mamba_vision import MambaUnet
+
 ANATOMY_GROUPS = {
     "RCA": [1, 2, 3, 4, 5, 6, 7, 8],
     "Left_Main": [9],
@@ -634,6 +636,8 @@ class GeoCoroModule(pl.LightningModule):
                     return F.interpolate(x, size=input_shape, mode='bilinear', align_corners=False)
                     
             return RepLKNetHamburger(self.in_channels, out_ch)
+        elif self.cfg.model_name == "mambaunet":
+            return MambaUnet(num_classes=out_ch)
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 
