@@ -80,7 +80,7 @@ if __name__ == "__main__":
             "f1_low": "$F_1^{(li)}$",
             "diameter_error": "$DE$",
             "cldice": "$clDice$",
-            "auc_uq": "$AUC_{ROC}$", 
+            "auc_uq": "$\mathcal{C}$", 
             "fg_mean_hd95": "$HD_{95}$"
         }
         

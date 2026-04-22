@@ -373,7 +373,7 @@ class GeoCoroModule(pl.LightningModule):
         elif self.cfg.model_name == "convnext_upernet":
             from transformers import UperNetForSemanticSegmentation, UperNetConfig
             config = UperNetConfig(
-                backbone="tu-convnext_base",
+                backbone="convnext_base",
                 backbone_kwargs={
                     "out_indices": (0, 1, 2, 3),
                     "num_channels": self.in_channels
@@ -600,8 +600,8 @@ class GeoCoroModule(pl.LightningModule):
             return model
         
         elif self.cfg.model_name == "replknet_hamburger":
-            from unireplknet import unireplknet_b, LayerNorm
-            from mmengine.registry import MODELS
+            from .unireplknet import unireplknet_b, LayerNorm
+            from mmseg.registry import MODELS
 
             class RepLKNetHamburger(nn.Module):
                 def __init__(self, in_channels, out_classes):

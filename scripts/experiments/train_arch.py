@@ -41,7 +41,8 @@ if __name__ == "__main__":
             f"semantic_seg_cardiag ({variant})",
             GeoCoroModule(cfg=model_cfg),
             dm,
-            trainer_args() 
+            trainer_args(),
+            False
         )
         
         test(model, dm, log_name="ablation", log_version=variant_name)
