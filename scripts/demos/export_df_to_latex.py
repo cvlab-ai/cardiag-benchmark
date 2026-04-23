@@ -71,7 +71,7 @@ def generate_full_latex_tabular(df, metrics_to_include, output_name="results_tab
 if __name__ == "__main__":
     # Ensure your CSV is in the same directory
     try:
-        df = pd.read_csv("master_aggregate_results.csv")
+        df = pd.read_csv("aggregated_model_results.csv")
         
         metrics_dict = {
             "fg_mean_f1": "$F_1^{(m)}$",
