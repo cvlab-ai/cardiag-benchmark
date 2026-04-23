@@ -13,10 +13,12 @@ def trainer_args():
     return args
 
 
-def train_with_clearml(task_name, *args, tags=None):
+def train_with_clearml(task_name, *args, tags=None, return_best_model_path=False):
     task = Task.init(task_name=task_name, project_name="segment cardiag", tags=tags)
-    model = train(task_name, *args)
+    model, best_model_path = train(task_name, *args)
     task.close()
+    if return_best_model_path:
+        return model, best_model_path
     return model
 
 
@@ -49,4 +51,4 @@ def train(task_name, model, dm, args, use_early_stopping=True):
         strategy="ddp_find_unused_parameters_true"
     )
     trainer.fit(model, dm)
-    return model
+    return model, trainer.checkpoint_callback.best_model_path

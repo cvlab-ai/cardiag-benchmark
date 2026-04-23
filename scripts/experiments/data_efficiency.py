@@ -37,13 +37,14 @@ def run(suffix, cfg):
             subset_fraction=frac,
             seed=42,
         )
-        model = train_with_clearml(
+        model, best_model_path = train_with_clearml(
             f"semantic_segmentation (data_efficiency: {frac} ({suffix}))",
             GeoCoroModule(cfg=cfg),
             dm,
-            trainer_args()
+            trainer_args(),
+            return_best_model_path=True
         )
-        test(model, dm, log_name="data_efficiency", log_version=f"{frac} ({suffix})")
+        test(model, dm, log_name="data_efficiency", log_version=f"{frac} ({suffix})", best_path=best_model_path)
 
 # run("baseline", GeoCoroConfig(use_ctrs_loss=False, use_bgs=False, use_cldice=False))
 # run("proposed", GeoCoroConfig())

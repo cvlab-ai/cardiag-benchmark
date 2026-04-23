@@ -3,6 +3,8 @@ from torch.utils.data import DataLoader, Dataset
 from pathlib import Path
 import numpy as np
 import cv2
+import torch
+from torch.utils.data import Subset
 from iterstrat.ml_stratifiers import MultilabelStratifiedKFold
 from .transforms import get_transforms, AugmentationConfig
 from .cardiag import CARDIAG_CLASS_MAP
@@ -32,19 +34,31 @@ class CARDIAGIndexedDataset(CARDIAGDataset):
         self.dirs = self.dirs
 
 class CARDIAGDataModule(pl.LightningDataModule):
-    def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig()):
+    def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig(), subset_fraction: float = 1.0, seed: int = 42):
         super().__init__()
         self.data_root = data_root
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.cfg = cfg
+        self.subset_fraction = subset_fraction
+        self.seed = seed
 
     def setup(self, stage=None):
-        self.train_ds = CARDIAGDataset(
+        full_train_ds = CARDIAGDataset(
             data_root=self.data_root, 
             split_file="train_split.txt", 
             transform=get_transforms("train", cfg=self.cfg)
         )
+
+        if self.subset_fraction < 1.0:
+            dataset_size = len(full_train_ds)
+            subset_size = int(dataset_size * self.subset_fraction)
+            generator = torch.Generator().manual_seed(self.seed)
+            indices = torch.randperm(dataset_size, generator=generator).tolist()
+            subset_indices = indices[:subset_size]
+            self.train_ds = Subset(full_train_ds, subset_indices)
+        else:
+            self.train_ds = full_train_ds
         
         self.val_ds = CARDIAGDataset(
             data_root=self.data_root, 
@@ -80,7 +94,7 @@ class CARDIAGDataModule(pl.LightningDataModule):
 
 class CARDIAGKFoldDataModule(CARDIAGDataModule):
     def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig(), k_folds: int = 5, seed: int = 42, fold_index: int = 0):
-        super().__init__(data_root=data_root, batch_size=batch_size, num_workers=num_workers, cfg=cfg)
+        super().__init__(data_root=data_root, batch_size=batch_size, num_workers=num_workers, cfg=cfg, seed=seed)
         self.k_folds = k_folds
         self.seed = seed
         self.fold_index = fold_index
@@ -97,7 +111,7 @@ class CARDIAGKFoldDataModule(CARDIAGDataModule):
             self.fold_splits = [{"train": [], "val": []}]
             self.train_ds = self._make_indexed_dataset([], get_transforms("train", cfg=self.cfg))
             self.val_ds = self._make_indexed_dataset([], get_transforms("val"))
-            self.test_ds = None
+            self.test_ds = self.val_ds
             return
 
         labels = self._build_multilabel_targets(all_dirs)
@@ -109,7 +123,7 @@ class CARDIAGKFoldDataModule(CARDIAGDataModule):
 
         self.train_ds = self._make_indexed_dataset(train_indices, get_transforms("train", cfg=self.cfg))
         self.val_ds = self._make_indexed_dataset(val_indices, get_transforms("val"))
-        self.test_ds = None
+        self.test_ds = self.val_ds
 
     def _load_or_create_folds(self, all_dirs, labels):
         import json
@@ -178,7 +192,10 @@ class CARDIAGKFoldDataModule(CARDIAGDataModule):
         return targets
 
     def test_dataloader(self):
-        return None
+        return DataLoader(
+            self.test_ds, batch_size=self.batch_size,
+            shuffle=False, num_workers=self.num_workers, pin_memory=True
+        )
 
 
 if __name__ == "__main__":
