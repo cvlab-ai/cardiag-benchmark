@@ -3,47 +3,43 @@ import cv2
 from pathlib import Path
 from monai.transforms import MapTransform
 
+CARDIAG_CLASS_MAP = {
+    # copy
+    "01": 1, "02": 2, "03": 3, "04": 4,
+    # merge
+    "16": 5, "16a": 5, "16b": 5, "16c": 5,
+    # copy
+    "05": 6, "06": 7, "07": 8, "08": 9,
+    # merge
+    "09": 10, "09a": 10,
+    # copy
+    "11": 11, "12": 12,
+    # merge
+    "12a": 13, "12b": 13,
+    # copy
+    "13": 14,
+    # merge
+    "14": 15, "14a": 15, "14b": 15
+}
 
-import numpy as np
-import cv2
-from pathlib import Path
-from monai.transforms import MapTransform
+CARDIAG_CLASS_MAP = {
+    # RCA
+    "01": 1, "02":2, "03": 3, "04": 4,
+    "16": 5, "16a": 6, "16b": 7, "16c": 8,
+    # LCA
+    "05": 9,
+    # LAD
+    "06": 10, "07": 11, "08": 12, "09": 13, "09a": 14, "10": 15, "10a": 16, "11": 17, "12": 18, "12a": 19, "12b": 20,
+    "13": 21, "14": 22, "14a": 23, "14b": 24, "15": 25,
+    # OTHER
+    "catheter": 26,
+}
 
 class LoadCARDIAGd(MapTransform):
     def __init__(self, keys, num_classes=27, num_intermediates=3):
         super().__init__(keys)
         self.num_classes = num_classes
-
-        self.class_map = {
-            # copy
-            "01": 1, "02": 2, "03": 3, "04": 4,
-            # merge
-            "16": 5, "16a": 5, "16b": 5, "16c": 5,
-            # copy
-            "05": 6, "06": 7, "07": 8, "08": 9,
-            # merge
-            "09": 10, "09a": 10,
-            # copy
-            "11": 11, "12": 12,
-            # merge
-            "12a": 13, "12b": 13,
-            # copy
-            "13": 14,
-            # merge
-            "14": 15, "14a": 15, "14b": 15
-        }
-        self.class_map = {
-            # RCA
-            "01": 1, "02":2, "03": 3, "04": 4, 
-            "16": 5, "16a": 6, "16b": 7, "16c": 8,
-            # LCA
-            "05": 9, 
-            # LAD
-            "06": 10, "07": 11, "08": 12, "09": 13, "09a": 14, "10": 15, "10a": 16, "11": 17, "12": 18, "12a": 19, "12b": 20,
-            "13": 21, "14": 22, "14a": 23, "14b": 24, "15": 25,
-            # OTHER
-            "catheter": 26,
-        }
+        self.class_map = CARDIAG_CLASS_MAP
         self.num_intermediates = num_intermediates
 
     def __call__(self, data):
