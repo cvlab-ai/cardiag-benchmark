@@ -21,7 +21,9 @@ from torchvision.models.segmentation.deeplabv3 import DeepLabHead
 from torchvision.models.segmentation.fcn import FCNHead
 from transformers import SegformerForSemanticSegmentation, SegformerConfig
 
-from angio_3dmatch.model.mamba.mamba_vision import MambaUnet
+from angio_3dmatch.model.mamba.mamba_vision import MambaUnet, VMUNet
+from angio_3dmatch.model.mamba.damamba import DAMamba_UNet
+from angio_3dmatch.model.mamba.mamba_swin import SwinUMamba
 
 ANATOMY_GROUPS = {
     "RCA": [1, 2, 3, 4, 5, 6, 7, 8],
@@ -638,6 +640,20 @@ class GeoCoroModule(pl.LightningModule):
             return RepLKNetHamburger(self.in_channels, out_ch)
         elif self.cfg.model_name == "mambaunet":
             return MambaUnet(num_classes=out_ch)
+        elif self.cfg.model_name == "vmunet":
+            return VMUNet(num_classes=out_ch)
+        elif self.cfg.model_name == "swinumamba":
+            return SwinUMamba(num_classes=out_ch)
+        elif self.cfg.model_name == "damamba":
+            return DAMamba_UNet(num_classes=out_ch)
+        elif self.cfg.model_name == "segformer_big":
+            size = "nvidia/mit-b4" 
+            config = SegformerConfig.from_pretrained(
+                size, 
+                num_channels=self.in_channels, 
+                num_labels=out_ch
+            )
+            return SegformerForSemanticSegmentation(config)
         else:
             raise ValueError(f"Unknown model: {self.cfg.model_name}")
 

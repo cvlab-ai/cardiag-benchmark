@@ -45,3 +45,20 @@ class MambaUnet(nn.Module):
             x = x.repeat(1,3,1,1)
         logits = self.mamba_unet(x)
         return logits
+    
+class VMUNet(nn.Module):
+    def __init__(self, num_classes=27, input_channels=3):
+        super().__init__()
+        self.vmunet = VSSM(
+            patch_size=4,
+            in_chans=input_channels,
+            num_classes=num_classes,
+            depths=[2, 2, 9, 2], 
+            dims=[96, 192, 384, 768],
+            drop_path_rate=0.2,
+        )
+
+    def forward(self, x):
+        if x.size()[1] == 1:
+            x = x.repeat(1,3,1,1)
+        return self.vmunet(x)
