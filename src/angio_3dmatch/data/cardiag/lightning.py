@@ -1,6 +1,7 @@
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader, Dataset
 from pathlib import Path
+import json
 import numpy as np
 import cv2
 import torch
@@ -32,6 +33,13 @@ class CARDIAGIndexedDataset(CARDIAGDataset):
         self.data_root = Path(data_root)
         self.transform = transform
         self.dirs = self.dirs
+
+
+class CARDIAGCenterDataset(CARDIAGDataset):
+    def __init__(self, data_root, dirs, transform=None):
+        self.data_root = Path(data_root)
+        self.transform = transform
+        self.dirs = list(dirs)
 
 class CARDIAGDataModule(pl.LightningDataModule):
     def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig(), subset_fraction: float = 1.0, seed: int = 42):
@@ -198,70 +206,246 @@ class CARDIAGKFoldDataModule(CARDIAGDataModule):
         )
 
 
+class CARDIAGCenterKFoldDataModule(pl.LightningDataModule):
+    def __init__(self, data_root: str, batch_size: int = 4, num_workers: int = 4, cfg: AugmentationConfig = AugmentationConfig(), seed: int = 42, fold_index: int = 0):
+        super().__init__()
+        self.data_root = Path(data_root)
+        self.batch_size = batch_size
+        self.num_workers = num_workers
+        self.cfg = cfg
+        self.seed = seed
+        self.fold_index = fold_index
+
+        self.all_dirs = []
+        self.centers = []
+        self.folds = []
+        self.fold_splits = []
+
+    def setup(self, stage=None):
+        entries = self._collect_entries_with_centers()
+        self.all_dirs = [e["dir"] for e in entries]
+
+        if len(entries) == 0:
+            self.centers = []
+            self.folds = [[]]
+            self.fold_splits = [{"center_id": None, "train": [], "val": []}]
+            self.train_ds = CARDIAGCenterDataset(self.data_root, [], transform=get_transforms("train", cfg=self.cfg))
+            self.val_ds = CARDIAGCenterDataset(self.data_root, [], transform=get_transforms("val"))
+            self.test_ds = self.val_ds
+            return
+
+        centers = sorted({e["center_id"] for e in entries})
+        self.centers = centers
+        self.folds = []
+        self.fold_splits = []
+
+        for center_id in centers:
+            val_indices = [i for i, e in enumerate(entries) if e["center_id"] == center_id]
+            train_indices = [i for i, e in enumerate(entries) if e["center_id"] != center_id]
+            self.folds.append(val_indices)
+            self.fold_splits.append({"center_id": center_id, "train": train_indices, "val": val_indices})
+
+        self._save_center_splits()
+
+        active_fold = self.fold_index % len(self.fold_splits)
+        train_dirs = [self.all_dirs[idx] for idx in self.fold_splits[active_fold]["train"]]
+        val_dirs = [self.all_dirs[idx] for idx in self.fold_splits[active_fold]["val"]]
+
+        self.train_ds = CARDIAGCenterDataset(self.data_root, train_dirs, transform=get_transforms("train", cfg=self.cfg))
+        self.val_ds = CARDIAGCenterDataset(self.data_root, val_dirs, transform=get_transforms("val"))
+        self.test_ds = self.val_ds
+
+    def set_fold(self, fold_index: int):
+        self.fold_index = fold_index
+
+    def _collect_entries_with_centers(self):
+        entries = []
+        for case_dir in sorted(self.data_root.iterdir(), key=lambda p: p.name):
+            if not case_dir.is_dir():
+                continue
+            if not (case_dir / "img.png").exists():
+                continue
+
+            metadata_path = case_dir / "metadata.json"
+            if not metadata_path.exists():
+                raise FileNotFoundError(f"Missing metadata.json in {case_dir}")
+
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            center_id = metadata.get("center_id")
+            if center_id is None:
+                raise KeyError(f"Missing center_id in {metadata_path}")
+
+            entries.append({"dir": case_dir.name, "center_id": str(center_id)})
+
+        return entries
+
+    def _save_center_splits(self):
+        split_file = self.data_root / f"center_kfold_splits_k{len(self.fold_splits)}_seed{self.seed}.json"
+        payload = {
+            "k_folds": len(self.fold_splits),
+            "seed": self.seed,
+            "centers": self.centers,
+            "dirs": self.all_dirs,
+            "splits": self.fold_splits,
+        }
+        split_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def train_dataloader(self):
+        return DataLoader(
+            self.train_ds, batch_size=self.batch_size,
+            shuffle=True, num_workers=self.num_workers, pin_memory=True, drop_last=True
+        )
+
+    def val_dataloader(self):
+        return DataLoader(
+            self.val_ds, batch_size=self.batch_size,
+            shuffle=False, num_workers=self.num_workers, pin_memory=True
+        )
+
+    def test_dataloader(self):
+        return DataLoader(
+            self.test_ds, batch_size=self.batch_size,
+            shuffle=False, num_workers=self.num_workers, pin_memory=True
+        )
+
+
 if __name__ == "__main__":
-    # K-Folds split verification
+    # Old test script (kept as comment)
+    # import argparse
+    #
+    # def _print_fold_matrix(class_names, global_counts, fold_counts):
+    #     col_width = 8
+    #     class_width = max(10, max(len(name) for name in class_names))
+    #     header = f"{'Class':>{class_width}s} | {'Global':>{col_width}s}"
+    #     for fold_idx in range(len(fold_counts)):
+    #         header += f" | {('Fold ' + str(fold_idx)):>{col_width}s}"
+    #     print(header)
+    #     print("-" * len(header))
+    #
+    #     for class_idx, class_name in enumerate(class_names):
+    #         row = f"{class_name:>{class_width}s} | {int(global_counts[class_idx]):>{col_width}d}"
+    #         for fold_idx in range(len(fold_counts)):
+    #             row += f" | {int(fold_counts[fold_idx][class_idx]):>{col_width}d}"
+    #         print(row)
+    #     print()
+    #
+    # parser = argparse.ArgumentParser(description="Validate CARDIAG k-fold splits")
+    # parser.add_argument("--data-root", default="data/stratified/clean", type=str)
+    # parser.add_argument("--k-folds", type=int, default=5)
+    # parser.add_argument("--seed", type=int, default=42)
+    # args = parser.parse_args()
+    #
+    # dm = CARDIAGKFoldDataModule(
+    #     data_root=args.data_root,
+    #     k_folds=args.k_folds,
+    #     seed=args.seed,
+    #     fold_index=0,
+    # )
+    # dm.setup()
+    #
+    # fold_sets = [set(fold) for fold in dm.folds]
+    # has_intersection = False
+    # for i in range(len(fold_sets)):
+    #     for j in range(i + 1, len(fold_sets)):
+    #         intersection = fold_sets[i].intersection(fold_sets[j])
+    #         if len(intersection) > 0:
+    #             has_intersection = True
+    #             print(f"[ERROR] Fold {i} intersects fold {j} on {len(intersection)} samples")
+    #
+    # if has_intersection:
+    #     print("[FAIL] Folds are not disjoint")
+    # else:
+    #     print("[OK] All folds are pairwise disjoint")
+    #
+    # covered = set().union(*fold_sets) if len(fold_sets) > 0 else set()
+    # print(f"Covered samples by val folds: {len(covered)}/{len(dm.all_dirs)}")
+    #
+    # labels = dm._build_multilabel_targets(dm.all_dirs)
+    # class_names = [name for name, _ in sorted(CARDIAG_CLASS_MAP.items(), key=lambda x: x[1])]
+    # class_counts = labels.sum(axis=0).astype(int)
+    # present = int((class_counts > 0).sum())
+    # fold_class_counts = []
+    #
+    # print(f"Classes present globally: {present}/{len(class_counts)}")
+    #
+    # for fold_idx, val_indices in enumerate(dm.folds):
+    #     val_labels = labels[val_indices] if len(val_indices) > 0 else np.zeros((0, labels.shape[1]), dtype=labels.dtype)
+    #     val_counts = val_labels.sum(axis=0).astype(int) if len(val_indices) > 0 else np.zeros(labels.shape[1], dtype=int)
+    #     val_present = int((val_counts > 0).sum())
+    #     fold_class_counts.append(val_counts)
+    #     print(f"Fold {fold_idx}: val_samples={len(val_indices)} val_classes_present={val_present}/{len(val_counts)}")
+    #
+    # _print_fold_matrix(class_names, class_counts, fold_class_counts)
+
+    # New center-based fold test script
     import argparse
 
-    def _print_fold_matrix(class_names, global_counts, fold_counts):
-        col_width = 8
-        class_width = max(10, max(len(name) for name in class_names))
-        header = f"{'Class':>{class_width}s} | {'Global':>{col_width}s}"
-        for fold_idx in range(len(fold_counts)):
-            header += f" | {('Fold ' + str(fold_idx)):>{col_width}s}"
-        print(header)
-        print("-" * len(header))
-
-        for class_idx, class_name in enumerate(class_names):
-            row = f"{class_name:>{class_width}s} | {int(global_counts[class_idx]):>{col_width}d}"
-            for fold_idx in range(len(fold_counts)):
-                row += f" | {int(fold_counts[fold_idx][class_idx]):>{col_width}d}"
-            print(row)
-        print()
-
-    parser = argparse.ArgumentParser(description="Validate CARDIAG k-fold splits")
-    parser.add_argument("--data-root", default="data/stratified/clean", type=str)
-    parser.add_argument("--k-folds", type=int, default=5)
+    parser = argparse.ArgumentParser(description="Validate CARDIAG center-based folds")
+    parser.add_argument("--data-root", default="../data/stratified/clean", type=str)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    dm = CARDIAGKFoldDataModule(
+    fold_builder = CARDIAGCenterKFoldDataModule(
         data_root=args.data_root,
-        k_folds=args.k_folds,
+        cfg=AugmentationConfig(),
         seed=args.seed,
         fold_index=0,
     )
-    dm.setup()
+    fold_builder.setup()
 
-    fold_sets = [set(fold) for fold in dm.folds]
-    has_intersection = False
-    for i in range(len(fold_sets)):
-        for j in range(i + 1, len(fold_sets)):
-            intersection = fold_sets[i].intersection(fold_sets[j])
-            if len(intersection) > 0:
-                has_intersection = True
-                print(f"[ERROR] Fold {i} intersects fold {j} on {len(intersection)} samples")
+    if len(fold_builder.fold_splits) == 0:
+        raise RuntimeError("No center folds found")
 
-    if has_intersection:
-        print("[FAIL] Folds are not disjoint")
+    center_by_dir = {}
+    root = Path(args.data_root)
+    for rel_dir in fold_builder.all_dirs:
+        metadata_path = root / rel_dir / "metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        center_by_dir[rel_dir] = str(metadata["center_id"])
+
+    seen_val_centers = set()
+    is_valid = True
+
+    for fold_idx, split in enumerate(fold_builder.fold_splits):
+        dm = CARDIAGCenterKFoldDataModule(
+            data_root=args.data_root,
+            cfg=AugmentationConfig(),
+            seed=args.seed,
+            fold_index=fold_idx,
+        )
+        dm.setup()
+
+        train_dirs = dm.train_ds.dirs
+        val_dirs = dm.val_ds.dirs
+        test_dirs = dm.test_ds.dirs
+
+        train_centers = sorted({center_by_dir[d] for d in train_dirs})
+        val_centers = sorted({center_by_dir[d] for d in val_dirs})
+        test_centers = sorted({center_by_dir[d] for d in test_dirs})
+
+        if len(val_centers) != 1:
+            is_valid = False
+            print(f"[ERROR] Fold {fold_idx}: val has {len(val_centers)} centers: {val_centers}")
+
+        if len(test_centers) != 1:
+            is_valid = False
+            print(f"[ERROR] Fold {fold_idx}: test has {len(test_centers)} centers: {test_centers}")
+
+        if len(val_centers) == 1 and val_centers[0] in seen_val_centers:
+            is_valid = False
+            print(f"[ERROR] Fold {fold_idx}: center {val_centers[0]} already used as val center")
+
+        if len(val_centers) == 1:
+            seen_val_centers.add(val_centers[0])
+
+        print(
+            f"Fold {fold_idx} | center={split['center_id']} | "
+            f"train={len(train_dirs)} (centers={len(train_centers)}) | "
+            f"val={len(val_dirs)} (centers={len(val_centers)}) | "
+            f"test={len(test_dirs)} (centers={len(test_centers)})"
+        )
+
+    if is_valid:
+        print(f"[OK] All folds are center-separated and unique. Folds={len(fold_builder.fold_splits)}")
     else:
-        print("[OK] All folds are pairwise disjoint")
-
-    covered = set().union(*fold_sets) if len(fold_sets) > 0 else set()
-    print(f"Covered samples by val folds: {len(covered)}/{len(dm.all_dirs)}")
-
-    labels = dm._build_multilabel_targets(dm.all_dirs)
-    class_names = [name for name, _ in sorted(CARDIAG_CLASS_MAP.items(), key=lambda x: x[1])]
-    class_counts = labels.sum(axis=0).astype(int)
-    present = int((class_counts > 0).sum())
-    fold_class_counts = []
-
-    print(f"Classes present globally: {present}/{len(class_counts)}")
-
-    for fold_idx, val_indices in enumerate(dm.folds):
-        val_labels = labels[val_indices] if len(val_indices) > 0 else np.zeros((0, labels.shape[1]), dtype=labels.dtype)
-        val_counts = val_labels.sum(axis=0).astype(int) if len(val_indices) > 0 else np.zeros(labels.shape[1], dtype=int)
-        val_present = int((val_counts > 0).sum())
-        fold_class_counts.append(val_counts)
-        print(f"Fold {fold_idx}: val_samples={len(val_indices)} val_classes_present={val_present}/{len(val_counts)}")
-
-    _print_fold_matrix(class_names, class_counts, fold_class_counts)
+        print("[FAIL] Center-based fold validation failed")
