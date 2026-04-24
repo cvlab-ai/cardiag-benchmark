@@ -25,6 +25,8 @@ def main():
     if not csv_files:
         print("No CSV files found matching the pattern.")
         return
+    
+    csv_files += ['results_x entropy_weighted.csv', 'results_x soft_voting.csv', 'results_x hard_voting.csv' ]
 
     metrics = [
         'fg_mean_f1', 
