@@ -183,14 +183,19 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                     fg_mean_dice = np.nanmean(sample_dice) 
                     fg_mean_hd95 = np.nanmean(sample_hd95)
 
-                    s_err = error_map[i].flatten()
                     s_uq = uncertainty_map[i].flatten()
+                    auc_uq_classes = []
                     
-                    # AUROC is only defined if we have both classes (errors and non-errors)
-                    if torch.sum(s_err) > 0 and torch.sum(1 - s_err) > 0:
-                        auc_uq = binary_auroc(s_uq, s_err).item()
-                    else:
-                        auc_uq = np.nan
+                    for cls_idx in range(1, num_classes):
+                        s_err_c = ((pred_indices[i] == cls_idx) != (y_indices[i] == cls_idx)).flatten().long()
+                        if torch.sum(s_err_c) > 0 and torch.sum(1 - s_err_c) > 0:
+                            auc_uq_classes.append(binary_auroc(s_uq, s_err_c).item())
+                        else:
+                            auc_uq_classes.append(np.nan)
+                    
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=RuntimeWarning)
+                        auc_uq = np.nanmean(auc_uq_classes)
 
                     stats = multiclass_stat_scores(
                         pred_indices[i:i+1], 

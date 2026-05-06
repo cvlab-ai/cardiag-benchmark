@@ -1,29 +1,33 @@
 #!/bin/bash
 
 MODELS=(
-        # "unet", 
-        # "attention_unet", 
-        # "deeplab", 
-        # "swinunetr", 
-        # "segformer", 
-        # "mednext",
-        # "deeplabv3plus",
-        # "convnext_deeplab",
-        # "convnextv2_deeplab",
-        # "pspnet",
-        # "fpn",
-        "upernet"
-        "convnext_upernet"
-        "segresnet"
-        # "convnext_fpn"
-        "xrayvision_unet"
-        "radimagenet_deeplab"
-        "nnunet"
-        "mask2former"
-        "replknet_deeplab"
-        "segnext"
-        "convnextv2_hamburger"
-        "replknet_hamburger"
+    # "damamba"
+    "swinumamba" # OK 
+    "vmunet" # OK
+    "segformer_big" # OK
+    "unet" 
+    "attention_unet" 
+    "deeplab" 
+    "swinunetr" 
+    "segformer" 
+    "mednext"
+    "deeplabv3plus"
+    "convnext_deeplab"
+    "convnextv2_deeplab"
+    "pspnet"
+    "fpn"
+    "upernet"
+    "convnext_upernet"
+    "segresnet"
+    "convnext_fpn"
+    "xrayvision_unet"
+    "radimagenet_deeplab"
+    "nnunet"
+    "mask2former"
+    "replknet_deeplab"
+    "segnext"
+    "convnextv2_hamburger"
+    "replknet_hamburger"
 )
 
 MAX_RETRIES=3
