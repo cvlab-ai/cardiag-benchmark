@@ -255,7 +255,7 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
         hd95_metric.reset()
 
         df_task = pd.DataFrame(sample_results)
-        task_csv_name = f"results_{task_name.replace('+', '').replace('/', '_')}_temp.csv"
+        task_csv_name = f"results_{task_name.replace('+', '').replace('/', '_')}.csv"
         df_task.to_csv(task_csv_name, index=False)
         print(f"Saved sample metrics to {task_csv_name}")
 
