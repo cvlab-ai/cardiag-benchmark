@@ -1,12 +1,11 @@
 import torch
-
 from pytorch_lightning import Trainer
 from pytorch_lightning.loggers import CSVLogger
-import torch
 import torch.nn.functional as F
 import pandas as pd
 import numpy as np
 import warnings
+import gc
 
 from tqdm import tqdm
 from pathlib import Path
@@ -168,8 +167,8 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
                 for _ in range(mc_passes):
                     mc_logits = model(x)
                     if isinstance(mc_logits, tuple): mc_logits = mc_logits[0]
-                    mc_preds_list.append(F.softmax(mc_logits, dim=1))
-                mean_mc_preds = torch.stack(mc_preds_list, dim=0).mean(dim=0)                
+                    mc_preds_list.append(F.softmax(mc_logits, dim=1).cpu())
+                mean_mc_preds = torch.stack(mc_preds_list, dim=0).mean(dim=0).to(device)                
                 uncertainty_map = -torch.sum(mean_mc_preds * torch.log(mean_mc_preds + 1e-8), dim=1)
                 error_map = (pred_indices != y_indices).long()
 
@@ -256,7 +255,7 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
         hd95_metric.reset()
 
         df_task = pd.DataFrame(sample_results)
-        task_csv_name = f"results_{task_name.replace('+', '').replace('/', '_')}.csv"
+        task_csv_name = f"results_{task_name.replace('+', '').replace('/', '_')}_temp.csv"
         df_task.to_csv(task_csv_name, index=False)
         print(f"Saved sample metrics to {task_csv_name}")
 
@@ -276,6 +275,10 @@ def evaluate_checkpoints(checkpoints, dm, model_class, num_classes=27, device="c
             agg_row[f"{metric}_ci95"] = ci_val
             
         all_aggregate_results.append(agg_row)
+
+        del model
+        torch.cuda.empty_cache()
+        gc.collect()
 
     df_agg = pd.DataFrame(all_aggregate_results)
     df_agg.to_csv(f"master_aggregate_results{suffix}.csv", index=False)

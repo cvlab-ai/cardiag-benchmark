@@ -43,12 +43,24 @@ def train(task_name, model, dm, args, use_early_stopping=True):
     )
     callbacks = [checkpoint_callback, early_stop_callback] if use_early_stopping else [checkpoint_callback]
 
-    trainer = Trainer(
-        max_epochs=args.max_epochs,
+    if hasattr(args, 'max_epochs'):
+        trainer = Trainer(
+            max_epochs=args.max_epochs,
+            callbacks=callbacks,
+            accelerator="gpu",
+            devices=-1,
+            strategy="ddp_find_unused_parameters_true"
+        )
+    else:
+        trainer = Trainer(
+        max_steps=args.max_steps,
+        val_check_interval=1.0, 
+        check_val_every_n_epoch=1,
         callbacks=callbacks,
         accelerator="gpu",
         devices=-1,
         strategy="ddp_find_unused_parameters_true"
     )
+        
     trainer.fit(model, dm)
     return model, trainer.checkpoint_callback.best_model_path
