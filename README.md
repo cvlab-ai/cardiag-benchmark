@@ -15,7 +15,7 @@ The dataset is available on Zenodo at [TODO](todo).
 
 ## Benchmarks - architecture sweep
 
-![alt text](image.png)
+![alt text](media/per_segment.png)
 **Figure 1**: Macro f1 across segments
 
 
