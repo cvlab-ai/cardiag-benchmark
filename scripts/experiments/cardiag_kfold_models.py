@@ -8,7 +8,7 @@ from angio_3dmatch.test import test
 
 
 # TODO: choose models
-DEFAULT_MODELS = ["unet", "attention_unet"]
+DEFAULT_MODELS = ["convnextv2_deeplab", "vmunet", "segnext_big", "fpn"]
 DATA_ROOT = "data/stratified/clean"
 K_FOLDS = 5
 SEED = 42

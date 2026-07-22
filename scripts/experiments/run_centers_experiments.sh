@@ -1,6 +1,6 @@
 #!/bin/bash
 MODELS=("convnextv2_deeplab" "vmunet" "segformer_big" "fpn")
-FOLDS=9
+FOLDS=5
 MAX_RETRIES=3
 MAX_EPOCHS=300
 
