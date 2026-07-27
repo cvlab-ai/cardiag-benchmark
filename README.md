@@ -73,6 +73,14 @@ uv pip install -e .
 If you find any of these useful please cite
 
 ```
-TODO ARXIV
+@misc{cardiag,
+      title={CARDIAG: A Dense Segment Classification Benchmark of Deep Learning Architectures for Coronary Angiography}, 
+      author={Dominik Bernard Lau and Hubert Malinowski and Jerzy Szyjut and Adam Brzeski and Tomasz Dziubich and Radosław Targoński and Tomasz Figatowski and Natalia Zielińska},
+      year={2026},
+      eprint={2607.22139},
+      archivePrefix={arXiv},
+      primaryClass={cs.CV},
+      url={https://arxiv.org/abs/2607.22139}, 
+}
 ```
 
